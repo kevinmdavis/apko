@@ -385,17 +385,27 @@ func TestExtendMatchesBuild(t *testing.T) {
 	idxA, idxB := filterTestIndex(a), filterTestIndex(b)
 
 	base := BuildPkgResolver(ctx, []NamedIndex{idxA})
-	baseNames := len(base.nameMap)
+	baseOverlay := len(base.overlayNames)
 	extended := base.Extend(ctx, idxB)
 	built := BuildPkgResolver(ctx, []NamedIndex{idxA, idxB})
 
-	require.Len(t, base.nameMap, baseNames, "Extend modified the original resolver")
-	require.Len(t, extended.nameMap, len(built.nameMap))
-	require.Len(t, extended.installIfMap, len(built.installIfMap))
-	for name, pkgs := range built.nameMap {
-		require.ElementsMatch(t, pkgs, extended.nameMap[name], name)
+	require.Len(t, base.overlayNames, baseOverlay, "Extend modified the original resolver")
+	names, triggers := map[string]bool{}, map[string]bool{}
+	for _, pkg := range slices.Concat(a, b) {
+		names[pkg.Name] = true
+		for _, provide := range pkg.Provides {
+			names[cachedResolvePackageNameVersionPin(provide).Name] = true
+		}
+		for _, dep := range pkg.InstallIf {
+			triggers[dep] = true
+		}
 	}
-	require.Equal(t, built.installIfMap, extended.installIfMap)
+	for name := range names {
+		require.ElementsMatch(t, built.allCandidates(name), extended.allCandidates(name), name)
+	}
+	for dep := range triggers {
+		require.Equal(t, built.allInstallIf(dep), extended.allInstallIf(dep), dep)
+	}
 	require.Equal(t, []NamedIndex{idxA, idxB}, extended.indexes)
 
 	rng := rand.New(rand.NewPCG(3, 4)) //nolint:gosec // deterministic test data
@@ -420,7 +430,7 @@ func TestExtendDoesNotShareAppendedSlices(t *testing.T) {
 		{Name: "foo", Version: "3-r0"},
 	})})
 	// Three appends leave spare capacity that an in-place append would share.
-	require.Greater(t, cap(base.nameMap["foo"]), len(base.nameMap["foo"]))
+	require.Greater(t, cap(base.allCandidates("foo")), len(base.allCandidates("foo")))
 
 	four := base.Extend(ctx, filterTestIndex([]*Package{{Name: "foo", Version: "4-r0"}}))
 	five := base.Extend(ctx, filterTestIndex([]*Package{{Name: "foo", Version: "5-r0"}}))
@@ -433,8 +443,8 @@ func TestExtendDoesNotShareAppendedSlices(t *testing.T) {
 		require.NoError(t, err)
 		require.Contains(t, got[0], tc.want)
 	}
-	require.Len(t, four.nameMap["foo"], 4)
-	require.Len(t, five.nameMap["foo"], 4)
+	require.Len(t, four.allCandidates("foo"), 4)
+	require.Len(t, five.allCandidates("foo"), 4)
 }
 
 func TestExtendKeepsFilter(t *testing.T) {
@@ -543,7 +553,7 @@ func TestRankedKeepsSharedSlices(t *testing.T) {
 		{Name: "foo", Version: "1-r0"},
 		{Name: "foo", Version: "2-r0"},
 	})})
-	before := slices.Clone(r.nameMap["foo"])
+	before := slices.Clone(r.allCandidates("foo"))
 
 	reversed := r.Ranked(func(rp *RepositoryPackage) uint64 {
 		if rp.Version == "1-r0" {
@@ -554,7 +564,7 @@ func TestRankedKeepsSharedSlices(t *testing.T) {
 	got, ok := reversed.candidates("foo")
 	require.True(t, ok)
 	require.Equal(t, "2-r0", got[0].Version)
-	require.Equal(t, before, r.nameMap["foo"], "Ranked reordered the shared map slice")
+	require.Equal(t, before, r.allCandidates("foo"), "Ranked reordered the shared map slice")
 
 	// A nil rank keeps the earlier one.
 	got, _ = reversed.Ranked(nil).candidates("foo")

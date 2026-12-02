@@ -702,8 +702,8 @@ func TestVersionHierarchy(t *testing.T) {
 		},
 	})
 	resolver := NewPkgResolver(context.Background(), testNamedRepositoryFromIndexes([]*RepositoryWithIndex{index}))
-	pkgWithVersions, ok := resolver.nameMap["multi-versioner"]
-	require.True(t, ok, "found multi-versioner in nameMap")
+	pkgWithVersions := resolver.allCandidates("multi-versioner")
+	require.NotEmpty(t, pkgWithVersions, "found multi-versioner")
 	for i, pkg := range pkgWithVersions {
 		require.True(t, pkg.Version == index.Packages()[i].Version, "multi-versioner has version")
 	}

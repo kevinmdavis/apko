@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -116,7 +115,7 @@ func TestSupersededIndexStillServedFromCache(t *testing.T) {
 	if globalResolverCache.len() != n {
 		t.Errorf("resolver cache grew from %d to %d entries on a repeated resolve over the same indexes", n, globalResolverCache.len())
 	}
-	if reflect.ValueOf(first.nameMap).Pointer() != reflect.ValueOf(second.nameMap).Pointer() {
+	if &first.built[0] != &second.built[0] {
 		t.Error("repeated resolve over a superseded index set rebuilt the resolver instead of reusing the cached one")
 	}
 }

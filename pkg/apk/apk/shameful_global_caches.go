@@ -24,12 +24,14 @@ import (
 )
 
 // maxResolverCacheEntries bounds the number of distinct index combinations
-// each derived cache retains. A multi-arch resolution inserts one resolver
-// entry per arch and one disqualify entry, so the live set is that times the
-// number of distinct repo combinations resolved concurrently. Superseded
+// each derived cache retains. A multi-arch resolution inserts a resolver
+// entry for its arch and one disqualify entry, so the live set is that times
+// the number of distinct repo combinations resolved concurrently. Superseded
 // generations that in-flight resolutions still request stay cached and age
-// out once enough newer combinations have been inserted. Every entry pins a
-// whole index generation, so raising this trades memory for hit rate.
+// out once enough newer combinations have been inserted. Resolvers share
+// each index's package maps, so an entry costs little beyond the index
+// generations it pins, and raising this trades memory for hit rate only
+// through those.
 //
 // The default of 64 can be overridden with ResolverCacheEntriesEnv; the value
 // is read once at process start.

@@ -58,13 +58,19 @@ func indexNames(indexes []NamedIndex) []string {
 type namedRepositoryWithIndex struct {
 	name string
 	repo *RepositoryWithIndex
+
+	// packageMaps builds the index's package maps on first use, so that
+	// every resolver over this index shares one copy.
+	packageMaps func() *packageMaps
 }
 
 func NewNamedRepositoryWithIndex(name string, repo *RepositoryWithIndex) NamedIndex {
-	return &namedRepositoryWithIndex{
+	n := &namedRepositoryWithIndex{
 		name: name,
 		repo: repo,
 	}
+	n.packageMaps = sync.OnceValue(func() *packageMaps { return buildPackageMaps(n) })
+	return n
 }
 
 func (n *namedRepositoryWithIndex) Name() string {
@@ -223,14 +229,23 @@ func (a *APK) GetRepositoryIndexes(ctx context.Context, ignoreSignatures bool) (
 // PkgResolver with only those indexes, or narrow an existing one with Filtered.
 // If the indexes change, you should generate a new pkgResolver.
 type PkgResolver struct {
-	indexes      []NamedIndex
-	nameMap      map[string][]*repositoryPackage
-	installIfMap map[string][]*repositoryPackage // contains any package that should be installed if the named package is installed
+	indexes []NamedIndex
+
+	// built holds the package maps of the indexes the resolver was built
+	// from, in order, shared with every other resolver over the same index.
+	// overlayNames and overlayInstallIf hold the full lookup for every key
+	// that is in more than one of built or that Extend added; any other key
+	// is in at most one of built. extended holds the packages Extend added.
+	// None of these are modified once the resolver is made.
+	built            []*packageMaps
+	overlayNames     map[string][]*repositoryPackage
+	overlayInstallIf map[string][]*repositoryPackage
+	extended         [][]repositoryPackage
 
 	// keep, when set, hides every package it rejects from resolution, and
 	// rank, when set, orders the packages a lookup returns. The kept* maps
-	// memoize both over nameMap and installIfMap lookups; like selected,
-	// they make a PkgResolver unsafe for concurrent use.
+	// memoize both over name and install-if lookups; like selected, they
+	// make a PkgResolver unsafe for concurrent use.
 	keep          PackageFilter
 	rank          PackageRank
 	keptNames     map[string][]*repositoryPackage
@@ -251,12 +266,14 @@ type PackageRank func(*RepositoryPackage) uint64
 // Clone returns a copy of PkgResolver.
 func (p *PkgResolver) Clone() *PkgResolver {
 	return &PkgResolver{
-		indexes:      p.indexes,
-		nameMap:      p.nameMap,
-		installIfMap: p.installIfMap,
-		keep:         p.keep,
-		rank:         p.rank,
-		selected:     map[string]*RepositoryPackage{},
+		indexes:          p.indexes,
+		built:            p.built,
+		overlayNames:     p.overlayNames,
+		overlayInstallIf: p.overlayInstallIf,
+		extended:         p.extended,
+		keep:             p.keep,
+		rank:             p.rank,
+		selected:         map[string]*RepositoryPackage{},
 	}
 }
 
@@ -338,12 +355,14 @@ func newPkgResolver(ctx context.Context, indexes []NamedIndex) *PkgResolver {
 	_, span := otel.Tracer("go-apk").Start(ctx, "NewPkgResolver")
 	defer span.End()
 
-	nameMap, installIfMap := mapPackages(indexes)
+	built := packageMapsOf(indexes)
+	names, installIf := mergePackageMaps(built)
 	return &PkgResolver{
-		indexes:      indexes,
-		nameMap:      nameMap,
-		installIfMap: installIfMap,
-		selected:     map[string]*RepositoryPackage{},
+		indexes:          indexes,
+		built:            built,
+		overlayNames:     names,
+		overlayInstallIf: installIf,
+		selected:         map[string]*RepositoryPackage{},
 	}
 }
 
@@ -352,94 +371,288 @@ func newPkgResolver(ctx context.Context, indexes []NamedIndex) *PkgResolver {
 // rank on p carry over, so a rank must place the added packages too. p itself is not modified, so resolutions already using p, or
 // other resolvers extended from it, are unaffected.
 //
-// Extending copies p's top-level maps, so it costs time proportional to the
-// number of names p knows about; batch additions where possible. Packages
-// already in p are not deduplicated.
+// A name's candidates are p's, then those of a resolver built from indexes.
+// Extending copies the lookups p's own extensions added, and those for the
+// names in more than one of the indexes p was built from, so it costs time
+// proportional to those and to indexes; batch additions where possible.
+// Packages already in p are not deduplicated.
 func (p *PkgResolver) Extend(ctx context.Context, indexes ...NamedIndex) *PkgResolver {
 	_, span := otel.Tracer("go-apk").Start(ctx, "PkgResolver.Extend")
 	defer span.End()
 
-	addNames, addInstallIf := mapPackages(indexes)
-
-	nameMap := maps.Clone(p.nameMap)
-	for name, pkgs := range addNames {
-		// Concat rather than append: the existing slices are shared with p
-		// and may have spare capacity.
-		nameMap[name] = slices.Concat(nameMap[name], pkgs)
+	// Build the added maps for this resolver alone rather than through
+	// packageMapsOf: the overlay below holds every key they have, so only
+	// their packages need to outlive this call.
+	added := make([]*packageMaps, len(indexes))
+	for i, index := range indexes {
+		added[i] = buildPackageMaps(index)
 	}
-	installIfMap := maps.Clone(p.installIfMap)
-	for dep, pkgs := range addInstallIf {
-		installIfMap[dep] = slices.Concat(installIfMap[dep], pkgs)
+	addedNames, addedInstallIf := mergePackageMaps(added)
+
+	names := maps.Clone(p.overlayNames)
+	installIf := maps.Clone(p.overlayInstallIf)
+	extended := slices.Clone(p.extended)
+	seenNames, seenInstallIf := map[string]bool{}, map[string]bool{}
+	for _, m := range added {
+		extended = append(extended, m.pkgs)
+		for name, e := range m.names {
+			if seenNames[name] {
+				continue
+			}
+			seenNames[name] = true
+			pkgs, ok := addedNames[name]
+			if !ok {
+				pkgs = e.pkgs
+			}
+			if base := p.allCandidates(name); len(base) != 0 {
+				// Concat rather than append: base is shared with p.
+				pkgs = slices.Concat(base, pkgs)
+			}
+			names[name] = pkgs
+		}
+		for dep, deps := range m.installIf {
+			if seenInstallIf[dep] {
+				continue
+			}
+			seenInstallIf[dep] = true
+			pkgs, ok := addedInstallIf[dep]
+			if !ok {
+				pkgs = deps
+			}
+			if base := p.allInstallIf(dep); len(base) != 0 {
+				pkgs = slices.Concat(base, pkgs)
+			}
+			installIf[dep] = pkgs
+		}
 	}
 
 	return &PkgResolver{
-		indexes:      slices.Concat(p.indexes, indexes),
-		nameMap:      nameMap,
-		installIfMap: installIfMap,
-		keep:         p.keep,
-		rank:         p.rank,
-		selected:     map[string]*RepositoryPackage{},
+		indexes:          slices.Concat(p.indexes, indexes),
+		built:            p.built,
+		overlayNames:     names,
+		overlayInstallIf: installIf,
+		extended:         extended,
+		keep:             p.keep,
+		rank:             p.rank,
+		selected:         map[string]*RepositoryPackage{},
 	}
 }
 
-// mapPackages indexes the packages of indexes by name and provided name, and
-// by each of their install-if triggers.
-func mapPackages(indexes []NamedIndex) (nameMap, installIfMap map[string][]*repositoryPackage) {
-	numPackages := 0
-	for _, index := range indexes {
-		numPackages += index.Count()
+// packageMaps indexes the packages of one index by name, by provided name
+// and by install-if trigger. It is not modified once built, so resolvers
+// over the same index can share it.
+type packageMaps struct {
+	// pkgs holds each package of the index, pinned to the index's name, in
+	// index order. The maps point into it.
+	pkgs []repositoryPackage
+	// names holds, for each name, the packages of that name in index order,
+	// then the packages that provide it. The providers are grouped by
+	// package name, the groups in the order their names first appear in the
+	// index, and each group is in index order with a package listed once per
+	// provide of the name.
+	names map[string]nameEntry
+	// installIf lists the packages with each install-if trigger in index
+	// order.
+	installIf map[string][]*repositoryPackage
+}
+
+type nameEntry struct {
+	pkgs []*repositoryPackage
+	// named is how many of pkgs, from the start, have the name itself.
+	named int
+}
+
+func buildPackageMaps(index NamedIndex) *packageMaps {
+	pkgs := index.Packages()
+	m := &packageMaps{
+		pkgs:      make([]repositoryPackage, len(pkgs)),
+		names:     map[string]nameEntry{},
+		installIf: map[string][]*repositoryPackage{},
 	}
-
-	nameMap = make(map[string][]*repositoryPackage, numPackages)
-	installIfMap = map[string][]*repositoryPackage{}
-
-	// create a map of every package by name and version to its RepositoryPackage
-	for _, index := range indexes {
-		for _, pkg := range index.Packages() {
-			nameMap[pkg.Name] = append(nameMap[pkg.Name], &repositoryPackage{
-				RepositoryPackage: pkg,
-				pinnedName:        index.Name(),
-			})
-			for _, dep := range pkg.InstallIf {
-				installIfMap[dep] = append(installIfMap[dep], &repositoryPackage{
-					RepositoryPackage: pkg,
-					pinnedName:        index.Name(),
-				})
+	var order []string
+	for i, pkg := range pkgs {
+		rp := &m.pkgs[i]
+		*rp = repositoryPackage{RepositoryPackage: pkg, pinnedName: index.Name()}
+		e, ok := m.names[pkg.Name]
+		if !ok {
+			order = append(order, pkg.Name)
+		}
+		e.pkgs = append(e.pkgs, rp)
+		e.named++
+		m.names[pkg.Name] = e
+		for _, dep := range pkg.InstallIf {
+			m.installIf[dep] = append(m.installIf[dep], rp)
+		}
+	}
+	for _, name := range order {
+		e := m.names[name]
+		for _, rp := range e.pkgs[:e.named] {
+			for _, provide := range rp.Provides {
+				pname := cachedResolvePackageNameVersionPin(provide).Name
+				pe := m.names[pname]
+				pe.pkgs = append(pe.pkgs, rp)
+				m.names[pname] = pe
 			}
 		}
 	}
-	// create a map of every provided file to its package
-	allPkgs := make([][]*repositoryPackage, 0, len(nameMap))
-	for _, pkgVersions := range nameMap {
-		allPkgs = append(allPkgs, pkgVersions)
+	return m
+}
+
+// packageMapsOf returns the package maps of each index. An index made by
+// NewNamedRepositoryWithIndex builds its maps once and shares them; any
+// other index gets maps of its own.
+func packageMapsOf(indexes []NamedIndex) []*packageMaps {
+	ms := make([]*packageMaps, len(indexes))
+	for i, index := range indexes {
+		if n, ok := index.(*namedRepositoryWithIndex); ok {
+			ms[i] = n.packageMaps()
+		} else {
+			ms[i] = buildPackageMaps(index)
+		}
 	}
-	for _, pkgVersions := range allPkgs {
-		for _, pkg := range pkgVersions {
-			for _, provide := range pkg.Provides {
-				name := cachedResolvePackageNameVersionPin(provide).Name
-				nameMap[name] = append(nameMap[name], pkg)
+	return ms
+}
+
+// mergePackageMaps returns the lookups for the names and install-if
+// triggers that are in more than one of ms, listed as for one index holding
+// the packages of ms in order. A key in only one of ms is left out.
+func mergePackageMaps(ms []*packageMaps) (names, installIf map[string][]*repositoryPackage) {
+	names = map[string][]*repositoryPackage{}
+	installIf = map[string][]*repositoryPackage{}
+	if len(ms) < 2 {
+		return names, installIf
+	}
+
+	// A key in more than one of ms is in one other than the largest, so
+	// only the others' keys need checking.
+	largest := 0
+	for i, m := range ms {
+		if len(m.names)+len(m.installIf) > len(ms[largest].names)+len(ms[largest].installIf) {
+			largest = i
+		}
+	}
+	for i, m := range ms {
+		if i == largest {
+			continue
+		}
+		for name := range m.names {
+			if _, done := names[name]; done {
+				continue
+			}
+			var entries []nameEntry
+			for _, other := range ms {
+				if e, ok := other.names[name]; ok {
+					entries = append(entries, e)
+				}
+			}
+			if len(entries) > 1 {
+				names[name] = mergeNameEntries(entries)
+			}
+		}
+		for dep := range m.installIf {
+			if _, done := installIf[dep]; done {
+				continue
+			}
+			var parts [][]*repositoryPackage
+			for _, other := range ms {
+				if pkgs, ok := other.installIf[dep]; ok {
+					parts = append(parts, pkgs)
+				}
+			}
+			if len(parts) > 1 {
+				installIf[dep] = slices.Concat(parts...)
 			}
 		}
 	}
-	return nameMap, installIfMap
+	return names, installIf
+}
+
+// mergeNameEntries lists a name's packages across indexes, given its entry
+// in each of them in order: the packages of that name in index order, then
+// the providers grouped by package name, the groups in the order their names
+// first appear and each group in index order.
+func mergeNameEntries(entries []nameEntry) []*repositoryPackage {
+	var named, providers []*repositoryPackage
+	for _, e := range entries {
+		named = append(named, e.pkgs[:e.named]...)
+		providers = append(providers, e.pkgs[e.named:]...)
+	}
+	group := map[string]int{}
+	for _, pkg := range providers {
+		if _, ok := group[pkg.Name]; !ok {
+			group[pkg.Name] = len(group)
+		}
+	}
+	slices.SortStableFunc(providers, func(a, b *repositoryPackage) int {
+		return cmp.Compare(group[a.Name], group[b.Name])
+	})
+	return append(named, providers...)
+}
+
+// allCandidates returns every package named or providing name, ignoring any
+// filter or rank. The result is shared and must not be modified.
+func (p *PkgResolver) allCandidates(name string) []*repositoryPackage {
+	if pkgs, ok := p.overlayNames[name]; ok {
+		return pkgs
+	}
+	for _, m := range p.built {
+		if e, ok := m.names[name]; ok {
+			return e.pkgs
+		}
+	}
+	return nil
+}
+
+// allInstallIf returns every package with the install-if trigger dep,
+// ignoring any filter or rank. The result is shared and must not be
+// modified.
+func (p *PkgResolver) allInstallIf(dep string) []*repositoryPackage {
+	if pkgs, ok := p.overlayInstallIf[dep]; ok {
+		return pkgs
+	}
+	for _, m := range p.built {
+		if pkgs, ok := m.installIf[dep]; ok {
+			return pkgs
+		}
+	}
+	return nil
+}
+
+// packages yields every package of the resolver's indexes, once for each
+// index it is in.
+func (p *PkgResolver) packages(yield func(*repositoryPackage) bool) {
+	for _, m := range p.built {
+		for i := range m.pkgs {
+			if !yield(&m.pkgs[i]) {
+				return
+			}
+		}
+	}
+	for _, pkgs := range p.extended {
+		for i := range pkgs {
+			if !yield(&pkgs[i]) {
+				return
+			}
+		}
+	}
 }
 
 // candidates returns the packages named or providing name that the filter
 // keeps. ok is false when there are none.
 func (p *PkgResolver) candidates(name string) (pkgs []*repositoryPackage, ok bool) {
-	return p.lookup(p.nameMap, &p.keptNames, name)
+	return p.lookup(p.allCandidates, &p.keptNames, name)
 }
 
 // installIf returns the packages with the install-if trigger dep that the
 // filter keeps. ok is false when there are none.
 func (p *PkgResolver) installIf(dep string) (pkgs []*repositoryPackage, ok bool) {
-	return p.lookup(p.installIfMap, &p.keptInstallIf, dep)
+	return p.lookup(p.allInstallIf, &p.keptInstallIf, dep)
 }
 
-func (p *PkgResolver) lookup(m map[string][]*repositoryPackage, memo *map[string][]*repositoryPackage, key string) ([]*repositoryPackage, bool) {
-	all, ok := m[key]
-	if !ok || (p.keep == nil && p.rank == nil) {
-		return all, ok
+func (p *PkgResolver) lookup(lookupAll func(string) []*repositoryPackage, memo *map[string][]*repositoryPackage, key string) ([]*repositoryPackage, bool) {
+	all := lookupAll(key)
+	if len(all) == 0 || (p.keep == nil && p.rank == nil) {
+		return all, len(all) != 0
 	}
 	if kept, done := (*memo)[key]; done {
 		return kept, len(kept) != 0
@@ -1481,8 +1694,8 @@ func maybedqerror(pkgs []*repositoryPackage, dq map[*RepositoryPackage]string) e
 // disqualifyResolverDifference is disqualifyDifference over the packages each
 // resolver's filter keeps. It does not touch the resolvers' memo maps.
 //
-// It calls each resolver's filter once per package, walking each nameMap
-// once, so its cost is proportional to the size of the resolvers, not to the
+// It calls each resolver's filter once per package, walking each resolver's
+// packages once, so its cost is proportional to the size of the resolvers, not to the
 // size of the resolution.
 func disqualifyResolverDifference(byArch map[string]*PkgResolver) map[*RepositoryPackage]string {
 	dq := map[*RepositoryPackage]string{}
@@ -1498,21 +1711,17 @@ func disqualifyResolverDifference(byArch map[string]*PkgResolver) map[*Repositor
 	perArch := make(map[string]archPackages, len(byArch))
 	for arch, r := range byArch {
 		ap := archPackages{allowed: map[string]map[string]struct{}{}}
-		for name, pkgs := range r.nameMap {
-			for _, pkg := range pkgs {
-				// Every package is listed under its own name; skip the
-				// entries for the names it provides.
-				if pkg.Name != name || (r.keep != nil && !r.keep(pkg.RepositoryPackage)) {
-					continue
-				}
-				ap.kept = append(ap.kept, pkg)
-				versions, ok := ap.allowed[pkg.Name]
-				if !ok {
-					versions = map[string]struct{}{}
-					ap.allowed[pkg.Name] = versions
-				}
-				versions[pkg.Version] = struct{}{}
+		for pkg := range r.packages {
+			if r.keep != nil && !r.keep(pkg.RepositoryPackage) {
+				continue
 			}
+			ap.kept = append(ap.kept, pkg)
+			versions, ok := ap.allowed[pkg.Name]
+			if !ok {
+				versions = map[string]struct{}{}
+				ap.allowed[pkg.Name] = versions
+			}
+			versions[pkg.Version] = struct{}{}
 		}
 		perArch[arch] = ap
 	}
@@ -1542,40 +1751,20 @@ func disqualifyDifference(ctx context.Context, byArch map[string][]NamedIndex) m
 		return dq
 	}
 
-	// arch -> name -> set[version]
-	allowablePackages := map[string]map[string]map[string]struct{}{}
-
+	archMaps := make(map[string][]*packageMaps, len(byArch))
 	for arch, indexes := range byArch {
-		// Build up a map per arch to quickly check existence of a package name+version.
-		allowed := map[string]map[string]struct{}{}
-		for _, index := range indexes {
-			for _, pkg := range index.Packages() {
-				versions, ok := allowed[pkg.Name]
-				if !ok {
-					versions = map[string]struct{}{}
-				}
-				versions[pkg.Version] = struct{}{}
-				allowed[pkg.Name] = versions
-			}
-		}
-		allowablePackages[arch] = allowed
+		archMaps[arch] = packageMapsOf(indexes)
 	}
 
-	for arch := range allowablePackages {
-		p := globalResolverCache.Get(ctx, byArch[arch])
-		for otherArch, allowed := range allowablePackages {
+	for arch, ms := range archMaps {
+		for otherArch, others := range archMaps {
 			if otherArch == arch {
 				continue
 			}
-
-			for _, pkgVersions := range p.nameMap {
-				for _, pkg := range pkgVersions {
-					versions, ok := allowed[pkg.Name]
-					if !ok {
-						dq[pkg.RepositoryPackage] = fmt.Sprintf("package %q not available for arch %q", pkg.Filename(), otherArch)
-						continue
-					}
-					if _, ok := versions[pkg.Version]; !ok {
+			for _, m := range ms {
+				for i := range m.pkgs {
+					pkg := &m.pkgs[i]
+					if !hasPackageVersion(others, pkg.Name, pkg.Version) {
 						dq[pkg.RepositoryPackage] = fmt.Sprintf("package %q not available for arch %q", pkg.Filename(), otherArch)
 					}
 				}
@@ -1584,4 +1773,18 @@ func disqualifyDifference(ctx context.Context, byArch map[string][]NamedIndex) m
 	}
 
 	return dq
+}
+
+// hasPackageVersion reports whether any of ms has a package called name at
+// version.
+func hasPackageVersion(ms []*packageMaps, name, version string) bool {
+	for _, m := range ms {
+		e := m.names[name]
+		for _, pkg := range e.pkgs[:e.named] {
+			if pkg.Version == version {
+				return true
+			}
+		}
+	}
+	return false
 }
