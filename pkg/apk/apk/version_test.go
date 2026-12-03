@@ -17,6 +17,9 @@ package apk
 import (
 	"context"
 	"fmt"
+	"regexp"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -926,6 +929,63 @@ func TestResolveVersion(t *testing.T) {
 	}
 }
 
+var (
+	refPackageNameRegex   = regexp.MustCompile(`^([^@=><~]+)(([=><~]+)([^@]+))?(@([a-zA-Z0-9]+))?$`)
+	refEndsWithReleaseStr = regexp.MustCompile(`-r\d+$`)
+)
+
+func init() {
+	refPackageNameRegex.Longest()
+}
+
+// refResolvePackageNameVersionPin is the original regexp implementation kept as
+// a test oracle to verify 100% behavioral parity and benchmark against.
+func refResolvePackageNameVersionPin(pkgName string) ParsedConstraint {
+	if strings.HasPrefix(pkgName, "so:") {
+		onlyPkgName, pkgVersion, found := strings.Cut(pkgName, "=")
+		if found && !refEndsWithReleaseStr.MatchString(pkgVersion) {
+			pkgName = onlyPkgName + "=0." + pkgVersion
+		}
+	}
+
+	parts := refPackageNameRegex.FindAllStringSubmatch(pkgName, -1)
+	if len(parts) == 0 || len(parts[0]) < 2 {
+		return ParsedConstraint{
+			Name: pkgName,
+			dep:  versionAny,
+		}
+	}
+	p := ParsedConstraint{
+		Name:    parts[0][1],
+		Version: parts[0][4],
+		pin:     parts[0][6],
+		dep:     versionAny,
+	}
+
+	matcher := parts[0][3]
+	if matcher != "" {
+		switch matcher {
+		case "=":
+			p.dep = versionEqual
+		case ">":
+			p.dep = versionGreater
+		case "<":
+			p.dep = versionLess
+		case ">=":
+			p.dep = versionGreaterEqual
+		case "<=":
+			p.dep = versionLessEqual
+		case "~":
+			p.dep = versionTilde
+		case "=~":
+			p.dep = versionTilde
+		default:
+			p.dep = versionAny
+		}
+	}
+	return p
+}
+
 func TestResolverPackageNameVersionPin(t *testing.T) {
 	tests := []struct {
 		input   string
@@ -934,9 +994,19 @@ func TestResolverPackageNameVersionPin(t *testing.T) {
 		dep     versionDependency
 		pin     string
 	}{
+		{"", "", "", versionAny, ""},
+		{"a", "a", "", versionAny, ""},
+		{"=", "=", "", versionAny, ""},
+		{"@", "@", "", versionAny, ""},
+		{"=1.2.3", "=1.2.3", "", versionAny, ""},
+		{"@edge", "@edge", "", versionAny, ""},
 		{"agetty", "agetty", "", versionAny, ""},
 		{"foo-dev", "foo-dev", "", versionAny, ""},
 		{"name@edge", "name", "", versionAny, "edge"},
+		{"name@Edge123", "name", "", versionAny, "Edge123"},
+		{"name@", "name@", "", versionAny, ""},
+		{"name@foo-bar", "name@foo-bar", "", versionAny, ""},
+		{"name@a@b", "name@a@b", "", versionAny, ""},
 		{"name=1.2.3", "name", "1.2.3", versionEqual, ""},
 		{"name>1.2.3", "name", "1.2.3", versionGreater, ""},
 		{"name<1.2.3", "name", "1.2.3", versionLess, ""},
@@ -944,19 +1014,220 @@ func TestResolverPackageNameVersionPin(t *testing.T) {
 		{"name<=1.2.3", "name", "1.2.3", versionLessEqual, ""},
 		{"name~1.2.3", "name", "1.2.3", versionTilde, ""},
 		{"name=~1.2.3", "name", "1.2.3", versionTilde, ""},
+		{"name==1.2.3", "name", "1.2.3", versionAny, ""},
+		{"name=>1.2.3", "name", "1.2.3", versionAny, ""},
+		{"name=", "name=", "", versionAny, ""},
+		{"name==", "name", "=", versionEqual, ""},
+		{"name===", "name", "=", versionAny, ""},
+		{"name>=", "name", "=", versionGreater, ""},
+		{"name=@edge", "name=@edge", "", versionAny, ""},
+		{"name==@edge", "name", "=", versionEqual, "edge"},
+		{"name=1=2", "name", "1=2", versionEqual, ""},
 		{"name@edge=1.2.3", "name@edge=1.2.3", "", versionAny, ""}, // wrong order, so just returns the whole thing
 		{"name=1.2.3@community", "name", "1.2.3", versionEqual, "community"},
+		{"name=1.2.3@", "name=1.2.3@", "", versionAny, ""},
+		{"name=1.2.3@foo-bar", "name=1.2.3@foo-bar", "", versionAny, ""},
+		{"name=1.2.3@a@b", "name=1.2.3@a@b", "", versionAny, ""},
+		{"name=1.2.3@pin\n", "name=1.2.3@pin\n", "", versionAny, ""},
+		{"foo\nbar=1.0\n2@pin", "foo\nbar", "1.0\n2", versionEqual, "pin"},
+		{"π=1.0@edge", "π", "1.0", versionEqual, "edge"},
+		{"foo=1.0@π", "foo=1.0@π", "", versionAny, ""},
+		{"\xff\xfe=1.0@pin", "\xff\xfe", "1.0", versionEqual, "pin"},
+		{"so:libfoo.so.6", "so:libfoo.so.6", "", versionAny, ""},
 		{"so:libfoo.so.6=6", "so:libfoo.so.6", "0.6", versionEqual, ""},
 		{"so:libfoo.so.6=1.0-r3", "so:libfoo.so.6", "1.0-r3", versionEqual, ""},
+		{"so:libfoo.so.6=-r0", "so:libfoo.so.6", "-r0", versionEqual, ""},
+		{"so:libfoo.so.6=1.0-r", "so:libfoo.so.6", "0.1.0-r", versionEqual, ""},
+		{"so:libfoo.so.6=1.0-r3a", "so:libfoo.so.6", "0.1.0-r3a", versionEqual, ""},
+		{"so:libfoo.so.6=", "so:libfoo.so.6", "0.", versionEqual, ""},
+		{"so:libfoo.so.6=6@edge", "so:libfoo.so.6", "0.6", versionEqual, "edge"},
+		{"so:libfoo.so.6=1.0-r3@edge", "so:libfoo.so.6", "0.1.0-r3", versionEqual, "edge"},
+		{"so:libfoo.so.6=@edge", "so:libfoo.so.6", "0.", versionEqual, "edge"},
+		{"so:libfoo.so.6=@bad-pin", "so:libfoo.so.6=0.@bad-pin", "", versionAny, ""},
+		{"so:libfoo.so.6=6@bad-pin", "so:libfoo.so.6=0.6@bad-pin", "", versionAny, ""},
+		{"so:libfoo.so.6>=6", "so:libfoo.so.6", "0.6", versionGreaterEqual, ""},
+		{"so:libfoo.so.6<=6", "so:libfoo.so.6", "0.6", versionLessEqual, ""},
+		{"so:libfoo.so.6>=1.0-r3", "so:libfoo.so.6", "1.0-r3", versionGreaterEqual, ""},
+		{"so:libfoo.so.6=~6", "so:libfoo.so.6", "0.~6", versionEqual, ""},
+		{"so:libfoo.so.6==6", "so:libfoo.so.6", "0.=6", versionEqual, ""},
+		{"so:libfoo.so.6>6", "so:libfoo.so.6", "6", versionGreater, ""},
+		{"so:libfoo@bar=6", "so:libfoo@bar=0.6", "", versionAny, ""},
+		{"so:libfoo@bar=1.0-r3", "so:libfoo@bar=1.0-r3", "", versionAny, ""},
+		{"so:foo>1=2", "so:foo", "1=0.2", versionGreater, ""},
+		{"so:foo>1=2-r0", "so:foo", "1=2-r0", versionGreater, ""},
+		{"so:=6", "so:", "0.6", versionEqual, ""},
+		{"so:=", "so:", "0.", versionEqual, ""},
+		{"so:foo@edge", "so:foo", "", versionAny, "edge"},
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
+		t.Run(fmt.Sprintf("%q", tt.input), func(t *testing.T) {
 			constraint := ResolvePackageNameVersionPin(tt.input)
 			require.Equal(t, tt.name, constraint.Name)
 			require.Equal(t, tt.version, constraint.Version)
 			require.Equal(t, tt.dep, constraint.dep)
 			require.Equal(t, tt.pin, constraint.pin)
+			require.Equal(t, refResolvePackageNameVersionPin(tt.input), constraint)
 		})
 	}
+}
+
+func TestResolvePackageNameVersionPinCombinatorialParity(t *testing.T) {
+	names := []string{"", "a", "foo-bar", "so:", "so:libfoo.so.6", "so:a@b", "π"}
+	ops := []string{"", "=", ">", "<", ">=", "<=", "~", "=~", "==", "=>", "==="}
+	vers := []string{"", "6", "1.2.3", "1.0-r3", "-r0", "1.0-r", "1.0-r3a", "1=2", "1=2-r0", "π", "\xff"}
+	pins := []string{"", "@", "@edge", "@A0z9", "@bad-pin", "@a@b", "@edge=1", "@edge\n", "@π"}
+
+	for _, name := range names {
+		for _, op := range ops {
+			for _, ver := range vers {
+				for _, pin := range pins {
+					input := name + op + ver + pin
+					got := ResolvePackageNameVersionPin(input)
+					want := refResolvePackageNameVersionPin(input)
+					if got != want {
+						t.Fatalf("mismatch for %q:\ngot:  %+v\nwant: %+v", input, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+func FuzzResolvePackageNameVersionPin(f *testing.F) {
+	seeds := []string{
+		"",
+		"agetty",
+		"name@edge",
+		"name=1.2.3@community",
+		"name>=1.2.3",
+		"name=~1.2.3",
+		"name==",
+		"name===",
+		"name=@edge",
+		"name==@edge",
+		"name@foo-bar",
+		"so:libfoo.so.6=6",
+		"so:libfoo.so.6=1.0-r3",
+		"so:libfoo.so.6=1.0-r3@edge",
+		"so:libfoo.so.6>=6",
+		"so:libfoo.so.6=~6",
+		"so:libfoo.so.6=",
+		"so:libfoo@bar=6",
+		"so:foo>1=2",
+		"π=1.0@edge",
+		"foo\nbar=1.0\n2@pin",
+	}
+	for _, s := range seeds {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, input string) {
+		got := ResolvePackageNameVersionPin(input)
+		want := refResolvePackageNameVersionPin(input)
+		if got != want {
+			t.Fatalf("mismatch for %q:\ngot:  %+v\nwant: %+v", input, got, want)
+		}
+	})
+}
+
+func BenchmarkResolvePackageNameVersionPin(b *testing.B) {
+	corpus := []string{
+		"busybox",
+		"glibc=2.39-r4",
+		"openssl>=3.2.0-r0@edge",
+		"cmd:sh=1.36.1-r15",
+		"so:libc.so.6=2.39-r4",
+		"so:libssl.so.3=3",
+		"python-3.12~3.12.2",
+		"ca-certificates-bundle@community",
+	}
+
+	var sink ParsedConstraint
+
+	b.Run("scanner/mixed", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := range b.N {
+			sink = ResolvePackageNameVersionPin(corpus[i%len(corpus)])
+		}
+	})
+
+	b.Run("scanner/plain", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			sink = ResolvePackageNameVersionPin("ca-certificates-bundle")
+		}
+	})
+
+	b.Run("scanner/version_pin", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			sink = ResolvePackageNameVersionPin("openssl>=3.2.0-r0@edge")
+		}
+	})
+
+	b.Run("scanner/so_with_release", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			sink = ResolvePackageNameVersionPin("so:libc.so.6=2.39-r4")
+		}
+	})
+
+	b.Run("scanner/so_without_release", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			sink = ResolvePackageNameVersionPin("so:libssl.so.3=3")
+		}
+	})
+
+	b.Run("regex_uncached/mixed", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := range b.N {
+			sink = refResolvePackageNameVersionPin(corpus[i%len(corpus)])
+		}
+	})
+
+	b.Run("regex_syncmap_hit/mixed", func(b *testing.B) {
+		var cache sync.Map
+		for _, s := range corpus {
+			cache.Store(s, refResolvePackageNameVersionPin(s))
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			s := corpus[i%len(corpus)]
+			if v, ok := cache.Load(s); ok {
+				sink = v.(ParsedConstraint)
+			} else {
+				p := refResolvePackageNameVersionPin(s)
+				cache.Store(s, p)
+				sink = p
+			}
+		}
+	})
+
+	b.Run("regex_syncmap_miss/unique", func(b *testing.B) {
+		const nUnique = 4096
+		unique := make([]string, nUnique)
+		for i := range unique {
+			unique[i] = fmt.Sprintf("pkg-%d=1.2.%d-r0", i, i)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		var cache sync.Map
+		for i := range b.N {
+			if i%nUnique == 0 {
+				cache = sync.Map{}
+			}
+			s := unique[i%nUnique]
+			if v, ok := cache.Load(s); ok {
+				sink = v.(ParsedConstraint)
+			} else {
+				p := refResolvePackageNameVersionPin(s)
+				cache.Store(s, p)
+				sink = p
+			}
+		}
+	})
+
+	_ = sink
 }
