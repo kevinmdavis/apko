@@ -16,7 +16,6 @@ package apk
 
 import (
 	"context"
-	"maps"
 	"slices"
 	"sync"
 
@@ -24,12 +23,12 @@ import (
 )
 
 // maxResolverCacheEntries bounds the number of distinct index combinations
-// each derived cache retains. A multi-arch resolution inserts one resolver
-// entry per arch and one disqualify entry, so the live set is that times the
-// number of distinct repo combinations resolved concurrently. Superseded
-// generations that in-flight resolutions still request stay cached and age
-// out once enough newer combinations have been inserted. Every entry pins a
-// whole index generation, so raising this trades memory for hit rate.
+// the resolver cache retains. A multi-arch resolution inserts one resolver
+// entry per arch, so the live set is that times the number of distinct repo
+// combinations resolved concurrently. Superseded generations that in-flight
+// resolutions still request stay cached and age out once enough newer
+// combinations have been inserted. Every entry pins a whole index generation,
+// so raising this trades memory for hit rate.
 //
 // The default of 64 can be overridden with ResolverCacheEntriesEnv; the value
 // is read once at process start.
@@ -100,7 +99,9 @@ type resolverCache struct {
 	*lruCache[*PkgResolver]
 }
 
-func (r *resolverCache) Get(ctx context.Context, indexes []NamedIndex) *PkgResolver {
+// get returns the cached read-only PkgResolver for indexes without cloning.
+// Callers must only read immutable fields (such as nameMap).
+func (r *resolverCache) get(ctx context.Context, indexes []NamedIndex) *PkgResolver {
 	pr, hit := r.getOrFill(indexes, func() *PkgResolver {
 		return newPkgResolver(ctx, indexes)
 	})
@@ -109,27 +110,9 @@ func (r *resolverCache) Get(ctx context.Context, indexes []NamedIndex) *PkgResol
 	} else {
 		apkometrics.RecordResolverCacheAccess(apkometrics.CacheResultMiss)
 	}
-	return pr.Clone()
+	return pr
 }
 
-// It is expensive to compute the difference between every architecture.
-// This caches that difference based on the input []NamedIndex for every architecture.
-var globalDisqualifyCache = &disqualifyCache{newLRUCache[map[*RepositoryPackage]string](maxResolverCacheEntries)}
-
-type disqualifyCache struct {
-	*lruCache[map[*RepositoryPackage]string]
-}
-
-func (r *disqualifyCache) Get(ctx context.Context, byArch map[string][]NamedIndex) map[*RepositoryPackage]string {
-	// Key by the arches in a fixed order so the same request always maps to
-	// the same entry regardless of map iteration order.
-	var indexes []NamedIndex
-	for _, arch := range slices.Sorted(maps.Keys(byArch)) {
-		indexes = append(indexes, byArch[arch]...)
-	}
-
-	dq, _ := r.getOrFill(indexes, func() map[*RepositoryPackage]string {
-		return disqualifyDifference(ctx, byArch)
-	})
-	return maps.Clone(dq)
+func (r *resolverCache) Get(ctx context.Context, indexes []NamedIndex) *PkgResolver {
+	return r.get(ctx, indexes).Clone()
 }

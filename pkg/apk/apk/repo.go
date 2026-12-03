@@ -506,13 +506,13 @@ func (p *PkgResolver) order(pkgs []*repositoryPackage, owned bool) []*repository
 }
 
 // We select the next package based on the smallest number of candidate packages.
-func (p *PkgResolver) nextPackage(packages []string, dq map[*RepositoryPackage]string) (string, error) {
+func (p *PkgResolver) nextPackage(packages []string, dq map[*RepositoryPackage]string, crossArch *crossArchChecker) (string, error) {
 	next := ""
 	leastDeps := 0
 
 	// first get the explicitly named packages
 	for _, pkgName := range packages {
-		pkgs, err := p.ResolvePackage(pkgName, dq)
+		pkgs, err := p.resolvePackages(pkgName, dq, crossArch)
 		if err != nil {
 			return "", &ConstraintError{pkgName, err}
 		}
@@ -536,14 +536,14 @@ func (p *PkgResolver) nextPackage(packages []string, dq map[*RepositoryPackage]s
 }
 
 // Disqualify anything that provides "constraint". This is used for !foo style constraints.
-func (p *PkgResolver) disqualifyProviders(constraint string, dq map[*RepositoryPackage]string) {
+func (p *PkgResolver) disqualifyProviders(constraint string, dq map[*RepositoryPackage]string, crossArch *crossArchChecker) {
 	parsed := cachedResolvePackageNameVersionPin(constraint)
 	providers, ok := p.candidates(parsed.Name)
 	if !ok {
 		return
 	}
 
-	conflicting := filterPackages(providers, dq, withVersion(parsed.Version, parsed.dep), withPreferPin(parsed.pin))
+	conflicting := filterPackages(providers, dq, crossArch, withVersion(parsed.Version, parsed.dep), withPreferPin(parsed.pin))
 
 	for _, conflict := range conflicting {
 		if _, dqed := dq[conflict.RepositoryPackage]; dqed {
@@ -587,7 +587,7 @@ func (p *PkgResolver) conflictingVersion(constraint ParsedConstraint, conflict *
 }
 
 // Disqualify anything that conflicts with the given pkg.
-func (p *PkgResolver) disqualifyConflicts(pkg *RepositoryPackage, dq map[*RepositoryPackage]string) {
+func (p *PkgResolver) disqualifyConflicts(pkg *RepositoryPackage, dq map[*RepositoryPackage]string, crossArch *crossArchChecker) {
 	for _, prov := range pkg.Provides {
 		constraint := cachedResolvePackageNameVersionPin(prov)
 		providers, ok := p.candidates(constraint.Name)
@@ -607,6 +607,11 @@ func (p *PkgResolver) disqualifyConflicts(pkg *RepositoryPackage, dq map[*Reposi
 
 			if !p.conflictingVersion(constraint, conflict) {
 				// The conflicting package provides the given name but the version is the same, so no conflict.
+				continue
+			}
+
+			if crossArch.isDisqualified(dq, conflict.RepositoryPackage) {
+				// Already disqualified on a sibling arch; keep that reason.
 				continue
 			}
 
@@ -652,10 +657,10 @@ func (p *PkgResolver) disqualify(dq map[*RepositoryPackage]string, pkg *Reposito
 
 // constrain looks through a list of constraints and disqualifies anything that would
 // conflict with any constraints that have a version selector (i.e. not versionAny).
-func (p *PkgResolver) constrain(constraints []string, dq map[*RepositoryPackage]string) error {
+func (p *PkgResolver) constrain(constraints []string, dq map[*RepositoryPackage]string, crossArch *crossArchChecker) error {
 	for _, constraint := range constraints {
 		if strings.HasPrefix(constraint, "!") {
-			p.disqualifyProviders(constraint[1:], dq)
+			p.disqualifyProviders(constraint[1:], dq, crossArch)
 			continue
 		}
 
@@ -727,7 +732,7 @@ func (p *PkgResolver) GetPackagesWithDependencies(ctx context.Context, packages 
 	ctx, span := otel.Tracer("go-apk").Start(ctx, "GetPackagesWithDependencies")
 	defer span.End()
 
-	return p.getPackagesWithDependencies(ctx, packages, globalDisqualifyCache.Get(ctx, allArchs))
+	return p.getPackagesWithDependencies(ctx, packages, p.crossArchFromIndexes(ctx, allArchs))
 }
 
 // GetPackagesWithDependenciesByArch is GetPackagesWithDependencies with the
@@ -736,11 +741,10 @@ func (p *PkgResolver) GetPackagesWithDependencies(ctx context.Context, packages 
 // disqualified unless each of them considers a package of the same name and
 // version. Their filters apply, and nothing is cached.
 //
-// Unlike GetPackagesWithDependencies, which builds its cross-arch set once
-// per set of indexes and caches it, every call walks each resolver in byArch
-// whole and calls its filter on every package, so a call costs time and
-// memory proportional to the resolvers, not to the packages resolved. A
-// single-arch resolution can pass a nil byArch to skip the walk.
+// Cross-arch availability is checked lazily only for the candidate packages
+// encountered during resolution, so a call costs work proportional to the
+// resolved graph rather than the whole index. A single-arch resolution can
+// pass a nil byArch to skip the check.
 //
 // The resolvers in byArch are only read, so one byArch may serve concurrent
 // resolutions of each of its arches provided their filters are safe for
@@ -749,12 +753,14 @@ func (p *PkgResolver) GetPackagesWithDependenciesByArch(ctx context.Context, pac
 	ctx, span := otel.Tracer("go-apk").Start(ctx, "GetPackagesWithDependenciesByArch")
 	defer span.End()
 
-	return p.getPackagesWithDependencies(ctx, packages, disqualifyResolverDifference(byArch))
+	return p.getPackagesWithDependencies(ctx, packages, p.crossArchFromResolvers(byArch))
 }
 
-// getPackagesWithDependencies resolves packages, starting from the
-// disqualifications in dq, which it takes ownership of.
-func (p *PkgResolver) getPackagesWithDependencies(ctx context.Context, packages []string, dq map[*RepositoryPackage]string) (toInstall []*RepositoryPackage, conflicts []string, err error) {
+// getPackagesWithDependencies resolves packages, lazily checking sibling
+// architectures via crossArch when non-nil.
+func (p *PkgResolver) getPackagesWithDependencies(ctx context.Context, packages []string, crossArch *crossArchChecker) (toInstall []*RepositoryPackage, conflicts []string, err error) {
+	dq := map[*RepositoryPackage]string{}
+
 	// We're going to mutate this as our set of input packages to install, so make a copy.
 	constraints := slices.Clone(packages)
 
@@ -769,7 +775,7 @@ func (p *PkgResolver) getPackagesWithDependencies(ctx context.Context, packages 
 		}
 	}
 
-	if err := p.constrain(constraints, dq); err != nil {
+	if err := p.constrain(constraints, dq, crossArch); err != nil {
 		return nil, nil, fmt.Errorf("constraining initial packages: %w", err)
 	}
 
@@ -784,12 +790,12 @@ func (p *PkgResolver) getPackagesWithDependencies(ctx context.Context, packages 
 	})
 
 	for len(constraints) != 0 {
-		next, err := p.nextPackage(constraints, dq)
+		next, err := p.nextPackage(constraints, dq, crossArch)
 		if err != nil {
 			return nil, nil, err
 		}
 
-		pkg, err := p.resolvePackage(next, dq)
+		pkg, err := p.resolvePackage(next, dq, crossArch)
 		if err != nil {
 			return nil, nil, &ConstraintError{next, err}
 		}
@@ -802,7 +808,7 @@ func (p *PkgResolver) getPackagesWithDependencies(ctx context.Context, packages 
 			return s == next
 		})
 
-		p.disqualifyConflicts(pkg, dq)
+		p.disqualifyConflicts(pkg, dq, crossArch)
 	}
 
 	// now get the dependencies for each package
@@ -810,7 +816,7 @@ func (p *PkgResolver) getPackagesWithDependencies(ctx context.Context, packages 
 		if strings.HasPrefix(pkgName, "!") {
 			continue
 		}
-		pkg, deps, confs, err := p.GetPackageWithDependencies(ctx, pkgName, dependenciesMap, dq)
+		pkg, deps, confs, err := p.getPackageWithDependencies(ctx, pkgName, dependenciesMap, dq, crossArch)
 		if err != nil {
 			return toInstall, nil, &ConstraintError{pkgName, err}
 		}
@@ -871,6 +877,10 @@ func (o originVersions) has(origin, version string) bool {
 // options may depend on whether or not one already is installed.
 // Must not modify the existing map directly.
 func (p *PkgResolver) GetPackageWithDependencies(ctx context.Context, pkgName string, existing map[string]*RepositoryPackage, dq map[*RepositoryPackage]string) (*RepositoryPackage, []*RepositoryPackage, []string, error) {
+	return p.getPackageWithDependencies(ctx, pkgName, existing, dq, nil)
+}
+
+func (p *PkgResolver) getPackageWithDependencies(ctx context.Context, pkgName string, existing map[string]*RepositoryPackage, dq map[*RepositoryPackage]string, crossArch *crossArchChecker) (*RepositoryPackage, []*RepositoryPackage, []string, error) {
 	parents := make(map[string]bool)
 	localExisting := make(map[string]*RepositoryPackage, len(existing))
 	existingOrigins := originVersions{}
@@ -881,13 +891,13 @@ func (p *PkgResolver) GetPackageWithDependencies(ctx context.Context, pkgName st
 		}
 	}
 
-	pkg, err := p.resolvePackage(pkgName, dq)
+	pkg, err := p.resolvePackage(pkgName, dq, crossArch)
 	if err != nil {
 		return nil, nil, nil, &ConstraintError{pkgName, err}
 	}
 
 	pin := cachedResolvePackageNameVersionPin(pkgName).pin
-	deps, conflicts, err := p.getPackageDependencies(ctx, pkg, pin, parents, localExisting, existingOrigins, dq)
+	deps, conflicts, err := p.getPackageDependencies(ctx, pkg, pin, parents, localExisting, existingOrigins, dq, crossArch)
 	if err != nil {
 		return nil, nil, nil, &DepError{pkg, err}
 	}
@@ -945,6 +955,10 @@ func (p *PkgResolver) GetPackageWithDependencies(ctx context.Context, pkgName st
 // and decreasing from there. In general, the first one in the list is the best match. This function
 // returns multiple in case you need to see all potential matches.
 func (p *PkgResolver) ResolvePackage(pkgName string, dq map[*RepositoryPackage]string) ([]*RepositoryPackage, error) {
+	return p.resolvePackages(pkgName, dq, nil)
+}
+
+func (p *PkgResolver) resolvePackages(pkgName string, dq map[*RepositoryPackage]string, crossArch *crossArchChecker) ([]*RepositoryPackage, error) {
 	constraint := cachedResolvePackageNameVersionPin(pkgName)
 	name, version, compare, pin := constraint.Name, constraint.Version, constraint.dep, constraint.pin
 	pkgsWithVersions, ok := p.candidates(name)
@@ -954,9 +968,9 @@ func (p *PkgResolver) ResolvePackage(pkgName string, dq map[*RepositoryPackage]s
 
 	// pkgsWithVersions contains a map of all versions of the package
 	// get the one that most matches what was requested
-	packages := filterPackages(pkgsWithVersions, dq, withVersion(version, compare), withPreferPin(pin))
+	packages := filterPackages(pkgsWithVersions, dq, crossArch, withVersion(version, compare), withPreferPin(pin))
 	if len(packages) == 0 {
-		return nil, maybedqerror(pkgsWithVersions, dq)
+		return nil, maybedqerror(pkgsWithVersions, dq, crossArch)
 	}
 	p.sortPackages(packages, nil, name, nil, nil, pin)
 	pkgs := make([]*RepositoryPackage, 0, len(packages))
@@ -970,7 +984,7 @@ func (p *PkgResolver) ResolvePackage(pkgName string, dq map[*RepositoryPackage]s
 }
 
 // This is like ResolvePackage but we only care about the best match and not all matches.
-func (p *PkgResolver) resolvePackage(pkgName string, dq map[*RepositoryPackage]string) (*RepositoryPackage, error) {
+func (p *PkgResolver) resolvePackage(pkgName string, dq map[*RepositoryPackage]string, crossArch *crossArchChecker) (*RepositoryPackage, error) {
 	constraint := cachedResolvePackageNameVersionPin(pkgName)
 	name, version, compare, pin := constraint.Name, constraint.Version, constraint.dep, constraint.pin
 
@@ -981,9 +995,9 @@ func (p *PkgResolver) resolvePackage(pkgName string, dq map[*RepositoryPackage]s
 
 	// pkgsWithVersions contains a map of all versions of the package
 	// get the one that most matches what was requested
-	packages := filterPackages(pkgsWithVersions, dq, withVersion(version, compare), withPreferPin(pin))
+	packages := filterPackages(pkgsWithVersions, dq, crossArch, withVersion(version, compare), withPreferPin(pin))
 	if len(packages) == 0 {
-		return nil, maybedqerror(pkgsWithVersions, dq)
+		return nil, maybedqerror(pkgsWithVersions, dq, crossArch)
 	}
 	return p.bestPackage(packages, nil, name, nil, nil, pin).RepositoryPackage, nil
 }
@@ -1016,7 +1030,7 @@ func (p *PkgResolver) resolvePackage(pkgName string, dq map[*RepositoryPackage]s
 // It might change the order of install.
 // In other words, this _should_ be a DAG (acyclical), but because the packages
 // are just listing dependencies in text, it might be cyclical. We need to be careful of that.
-func (p *PkgResolver) getPackageDependencies(ctx context.Context, pkg *RepositoryPackage, allowPin string, parents map[string]bool, existing map[string]*RepositoryPackage, existingOrigins originVersions, dq map[*RepositoryPackage]string) (dependencies []*RepositoryPackage, conflicts []string, err error) {
+func (p *PkgResolver) getPackageDependencies(ctx context.Context, pkg *RepositoryPackage, allowPin string, parents map[string]bool, existing map[string]*RepositoryPackage, existingOrigins originVersions, dq map[*RepositoryPackage]string, crossArch *crossArchChecker) (dependencies []*RepositoryPackage, conflicts []string, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, context.Cause(ctx)
 	}
@@ -1034,7 +1048,7 @@ func (p *PkgResolver) getPackageDependencies(ctx context.Context, pkg *Repositor
 
 	constraints := slices.Clone(pkg.Dependencies)
 
-	if err := p.constrain(constraints, dq); err != nil {
+	if err := p.constrain(constraints, dq, crossArch); err != nil {
 		return nil, nil, fmt.Errorf("constraining deps: %w", err)
 	}
 
@@ -1140,12 +1154,13 @@ func (p *PkgResolver) getPackageDependencies(ctx context.Context, pkg *Repositor
 			// get the one that most matches what was requested
 			pkgs := filterPackages(depPkgWithVersions,
 				dq,
+				crossArch,
 				withVersion(version, compare),
 				withAllowPin(allowPin),
 				withInstalledPackage(existing[name]),
 			)
 			if len(pkgs) == 0 {
-				return nil, nil, &ConstraintError{dep, maybedqerror(depPkgWithVersions, dq)}
+				return nil, nil, &ConstraintError{dep, maybedqerror(depPkgWithVersions, dq, crossArch)}
 			}
 			options[dep] = pkgs
 		}
@@ -1181,7 +1196,7 @@ func (p *PkgResolver) getPackageDependencies(ctx context.Context, pkg *Repositor
 		}
 
 		depPkg := best.RepositoryPackage
-		p.disqualifyConflicts(depPkg, dq)
+		p.disqualifyConflicts(depPkg, dq, crossArch)
 
 		// and then recurse to its children
 		// each child gets the parental chain, but should not affect any others,
@@ -1196,7 +1211,7 @@ func (p *PkgResolver) getPackageDependencies(ctx context.Context, pkg *Repositor
 			return nil, nil, err
 		}
 
-		subDeps, confs, err := p.getPackageDependencies(ctx, depPkg, allowPin, childParents, existing, existingOrigins, dq)
+		subDeps, confs, err := p.getPackageDependencies(ctx, depPkg, allowPin, childParents, existing, existingOrigins, dq, crossArch)
 		if err != nil {
 			return nil, nil, &ConstraintError{name, &DepError{depPkg, err}}
 		}
@@ -1462,11 +1477,15 @@ func (e *DisqualifiedError) Unwrap() error {
 	return e.Wrapped
 }
 
-func maybedqerror(pkgs []*repositoryPackage, dq map[*RepositoryPackage]string) error {
+func maybedqerror(pkgs []*repositoryPackage, dq map[*RepositoryPackage]string, crossArch *crossArchChecker) error {
 	errs := make([]error, 0, len(pkgs))
 	for _, pkg := range pkgs {
-		reason, ok := dq[pkg.RepositoryPackage]
-		if ok {
+		if reason, ok := dq[pkg.RepositoryPackage]; ok {
+			errs = append(errs, &DisqualifiedError{pkg.RepositoryPackage, errors.New(reason)})
+		} else if reason := crossArch.reason(pkg.RepositoryPackage); reason != "" {
+			if dq != nil {
+				dq[pkg.RepositoryPackage] = reason
+			}
 			errs = append(errs, &DisqualifiedError{pkg.RepositoryPackage, errors.New(reason)})
 		}
 	}
@@ -1478,110 +1497,126 @@ func maybedqerror(pkgs []*repositoryPackage, dq map[*RepositoryPackage]string) e
 	return errors.New("not in indexes")
 }
 
-// disqualifyResolverDifference is disqualifyDifference over the packages each
-// resolver's filter keeps. It does not touch the resolvers' memo maps.
-//
-// It calls each resolver's filter once per package, walking each nameMap
-// once, so its cost is proportional to the size of the resolvers, not to the
-// size of the resolution.
-func disqualifyResolverDifference(byArch map[string]*PkgResolver) map[*RepositoryPackage]string {
-	dq := map[*RepositoryPackage]string{}
-	if len(byArch) <= 1 {
-		return dq
-	}
-
-	type archPackages struct {
-		kept []*repositoryPackage
-		// name -> set[version]
-		allowed map[string]map[string]struct{}
-	}
-	perArch := make(map[string]archPackages, len(byArch))
-	for arch, r := range byArch {
-		ap := archPackages{allowed: map[string]map[string]struct{}{}}
-		for name, pkgs := range r.nameMap {
-			for _, pkg := range pkgs {
-				// Every package is listed under its own name; skip the
-				// entries for the names it provides.
-				if pkg.Name != name || (r.keep != nil && !r.keep(pkg.RepositoryPackage)) {
-					continue
-				}
-				ap.kept = append(ap.kept, pkg)
-				versions, ok := ap.allowed[pkg.Name]
-				if !ok {
-					versions = map[string]struct{}{}
-					ap.allowed[pkg.Name] = versions
-				}
-				versions[pkg.Version] = struct{}{}
-			}
-		}
-		perArch[arch] = ap
-	}
-
-	for arch, ap := range perArch {
-		for _, pkg := range ap.kept {
-			for otherArch, other := range perArch {
-				if otherArch == arch {
-					continue
-				}
-				if _, ok := other.allowed[pkg.Name][pkg.Version]; !ok {
-					dq[pkg.RepositoryPackage] = fmt.Sprintf("package %q not available for arch %q", pkg.Filename(), otherArch)
-					break
-				}
-			}
-		}
-	}
-
-	return dq
+type archResolver struct {
+	arch     string
+	resolver *PkgResolver
 }
 
-func disqualifyDifference(ctx context.Context, byArch map[string][]NamedIndex) map[*RepositoryPackage]string {
-	dq := map[*RepositoryPackage]string{}
+type nameVer struct {
+	name, version string
+}
 
-	if len(byArch) == 1 {
-		// There is no difference between archs if we have one arch.
-		return dq
+// crossArchChecker lazily checks whether a candidate package's (name, version)
+// is available on every sibling architecture. It is scoped to a single solve
+// and memoizes results by (name, version) so repeated lookups (for instance via
+// virtual provides) avoid rescanning sibling resolvers.
+type crossArchChecker struct {
+	siblings []archResolver
+	memo     map[nameVer]string // empty value means available on all siblings
+}
+
+// crossArchFromIndexes returns a crossArchChecker over all sibling arch indexes
+// in allArchs, obtaining their resolvers from globalResolverCache in sorted
+// arch order.
+func (p *PkgResolver) crossArchFromIndexes(ctx context.Context, allArchs map[string][]NamedIndex) *crossArchChecker {
+	if len(allArchs) <= 1 {
+		return nil
 	}
-
-	// arch -> name -> set[version]
-	allowablePackages := map[string]map[string]map[string]struct{}{}
-
-	for arch, indexes := range byArch {
-		// Build up a map per arch to quickly check existence of a package name+version.
-		allowed := map[string]map[string]struct{}{}
-		for _, index := range indexes {
-			for _, pkg := range index.Packages() {
-				versions, ok := allowed[pkg.Name]
-				if !ok {
-					versions = map[string]struct{}{}
-				}
-				versions[pkg.Version] = struct{}{}
-				allowed[pkg.Name] = versions
-			}
+	siblings := make([]archResolver, 0, len(allArchs))
+	for _, arch := range slices.Sorted(maps.Keys(allArchs)) {
+		idxs := allArchs[arch]
+		if slices.Equal(idxs, p.indexes) {
+			continue
 		}
-		allowablePackages[arch] = allowed
+		var r *PkgResolver
+		if len(idxs) > 0 {
+			r = globalResolverCache.get(ctx, idxs)
+		}
+		siblings = append(siblings, archResolver{
+			arch:     arch,
+			resolver: r,
+		})
 	}
+	if len(siblings) == 0 {
+		return nil
+	}
+	return &crossArchChecker{siblings: siblings}
+}
 
-	for arch := range allowablePackages {
-		p := globalResolverCache.Get(ctx, byArch[arch])
-		for otherArch, allowed := range allowablePackages {
-			if otherArch == arch {
-				continue
-			}
+// crossArchFromResolvers returns a crossArchChecker over all sibling resolvers
+// in byArch in sorted arch order.
+func (p *PkgResolver) crossArchFromResolvers(byArch map[string]*PkgResolver) *crossArchChecker {
+	if len(byArch) <= 1 {
+		return nil
+	}
+	siblings := make([]archResolver, 0, len(byArch))
+	for _, arch := range slices.Sorted(maps.Keys(byArch)) {
+		other := byArch[arch]
+		if other == p {
+			continue
+		}
+		siblings = append(siblings, archResolver{
+			arch:     arch,
+			resolver: other,
+		})
+	}
+	if len(siblings) == 0 {
+		return nil
+	}
+	return &crossArchChecker{siblings: siblings}
+}
 
-			for _, pkgVersions := range p.nameMap {
-				for _, pkg := range pkgVersions {
-					versions, ok := allowed[pkg.Name]
-					if !ok {
-						dq[pkg.RepositoryPackage] = fmt.Sprintf("package %q not available for arch %q", pkg.Filename(), otherArch)
-						continue
-					}
-					if _, ok := versions[pkg.Version]; !ok {
-						dq[pkg.RepositoryPackage] = fmt.Sprintf("package %q not available for arch %q", pkg.Filename(), otherArch)
-					}
-				}
-			}
+// hasNamedVersion reports whether p considers any package with the exact
+// given name and version. It reads p.nameMap and p.keep directly without
+// touching p's memo maps, so it is safe to call concurrently on a shared
+// resolver provided p.keep is safe for concurrent use.
+func (p *PkgResolver) hasNamedVersion(name, version string) bool {
+	if p == nil {
+		return false
+	}
+	for _, cand := range p.nameMap[name] {
+		if cand.Name == name && cand.Version == version && (p.keep == nil || p.keep(cand.RepositoryPackage)) {
+			return true
 		}
 	}
+	return false
+}
 
-	return dq
+// reason returns the disqualification reason if pkg's (name, version) is
+// missing from any sibling arch, or "" if it is available on all of them.
+func (c *crossArchChecker) reason(pkg *RepositoryPackage) string {
+	if c == nil || len(c.siblings) == 0 {
+		return ""
+	}
+	key := nameVer{name: pkg.Name, version: pkg.Version}
+	if reason, ok := c.memo[key]; ok {
+		return reason
+	}
+	var reason string
+	for _, sib := range c.siblings {
+		if !sib.resolver.hasNamedVersion(pkg.Name, pkg.Version) {
+			reason = fmt.Sprintf("package %q not available for arch %q", pkg.Filename(), sib.arch)
+			break
+		}
+	}
+	if c.memo == nil {
+		c.memo = map[nameVer]string{}
+	}
+	c.memo[key] = reason
+	return reason
+}
+
+// isDisqualified reports whether pkg is disqualified either in dq or by a
+// missing sibling architecture, recording any cross-arch reason in dq.
+func (c *crossArchChecker) isDisqualified(dq map[*RepositoryPackage]string, pkg *RepositoryPackage) bool {
+	if _, dqed := dq[pkg]; dqed {
+		return true
+	}
+	if reason := c.reason(pkg); reason != "" {
+		if dq != nil {
+			dq[pkg] = reason
+		}
+		return true
+	}
+	return false
 }
