@@ -387,40 +387,139 @@ func (p *PkgResolver) Extend(ctx context.Context, indexes ...NamedIndex) *PkgRes
 func mapPackages(indexes []NamedIndex) (nameMap, installIfMap map[string][]*repositoryPackage) {
 	numPackages := 0
 	for _, index := range indexes {
-		numPackages += index.Count()
+		if n := index.Count(); n > 0 {
+			numPackages += n
+		}
 	}
 
-	nameMap = make(map[string][]*repositoryPackage, numPackages)
-	installIfMap = map[string][]*repositoryPackage{}
-
-	// create a map of every package by name and version to its RepositoryPackage
+	// Store all repositoryPackage wrappers in one contiguous slab instead of
+	// allocating individually per package and per install-if trigger.
+	backing := make([]repositoryPackage, 0, numPackages)
+	totalProvides := 0
+	totalInstallIf := 0
 	for _, index := range indexes {
+		pinnedName := index.Name()
 		for _, pkg := range index.Packages() {
-			nameMap[pkg.Name] = append(nameMap[pkg.Name], &repositoryPackage{
+			backing = append(backing, repositoryPackage{
 				RepositoryPackage: pkg,
-				pinnedName:        index.Name(),
+				pinnedName:        pinnedName,
 			})
-			for _, dep := range pkg.InstallIf {
-				installIfMap[dep] = append(installIfMap[dep], &repositoryPackage{
-					RepositoryPackage: pkg,
-					pinnedName:        index.Name(),
-				})
-			}
+			totalProvides += len(pkg.Provides)
+			totalInstallIf += len(pkg.InstallIf)
 		}
 	}
-	// create a map of every provided file to its package
-	allPkgs := make([][]*repositoryPackage, 0, len(nameMap))
-	for _, pkgVersions := range nameMap {
-		allPkgs = append(allPkgs, pkgVersions)
+	if len(backing) == 0 {
+		return map[string][]*repositoryPackage{}, map[string][]*repositoryPackage{}
 	}
-	for _, pkgVersions := range allPkgs {
-		for _, pkg := range pkgVersions {
-			for _, provide := range pkg.Provides {
-				name := cachedResolvePackageNameVersionPin(provide).Name
-				nameMap[name] = append(nameMap[name], pkg)
+
+	// Pass 1: assign each distinct name/provide key a dense ID, count entries
+	// per key, and record the ID per package/provide so pass 2 needs no map
+	// lookups or repeated provide parsing.
+	hint := len(backing) / 8
+	nameIdx := make(map[string]uint32, hint)
+	nameCounts := make([]int, 0, hint)
+	pkgNameIDs := make([]uint32, len(backing))
+	provNameIDs := make([]uint32, 0, totalProvides)
+
+	for i := range backing {
+		pkg := &backing[i]
+		id, ok := nameIdx[pkg.Name]
+		if !ok {
+			id = uint32(len(nameCounts))
+			nameIdx[pkg.Name] = id
+			nameCounts = append(nameCounts, 0)
+		}
+		nameCounts[id]++
+		pkgNameIDs[i] = id
+
+		for _, provide := range pkg.Provides {
+			name := cachedResolvePackageNameVersionPin(provide).Name
+			id, ok := nameIdx[name]
+			if !ok {
+				id = uint32(len(nameCounts))
+				nameIdx[name] = id
+				nameCounts = append(nameCounts, 0)
 			}
+			nameCounts[id]++
+			provNameIDs = append(provNameIDs, id)
 		}
 	}
+
+	// Pass 2: allocate nameMap sized to the exact unique key count and one
+	// contiguous pointer slab. Each sub-slice is capped to its exact length so
+	// a later append cannot overwrite an adjacent key's elements.
+	nameMap = make(map[string][]*repositoryPackage, len(nameIdx))
+	nameRefs := make([]*repositoryPackage, len(backing)+totalProvides)
+	offsets := nameCounts // reuse counts storage as write cursors
+	off := 0
+	for name, id := range nameIdx {
+		n := nameCounts[id]
+		nameMap[name] = nameRefs[off : off+n : off+n]
+		offsets[id] = off
+		off += n
+	}
+
+	// Populate direct names first, then provides, both in index order.
+	for i := range backing {
+		id := pkgNameIDs[i]
+		pos := offsets[id]
+		nameRefs[pos] = &backing[i]
+		offsets[id] = pos + 1
+	}
+	pidx := 0
+	for i := range backing {
+		pkg := &backing[i]
+		for range pkg.Provides {
+			id := provNameIDs[pidx]
+			pidx++
+			pos := offsets[id]
+			nameRefs[pos] = pkg
+			offsets[id] = pos + 1
+		}
+	}
+
+	if totalInstallIf == 0 {
+		return nameMap, map[string][]*repositoryPackage{}
+	}
+
+	installIfIdx := map[string]uint32{}
+	var installIfCounts []int
+	installIfIDs := make([]uint32, 0, totalInstallIf)
+	for i := range backing {
+		for _, dep := range backing[i].InstallIf {
+			id, ok := installIfIdx[dep]
+			if !ok {
+				id = uint32(len(installIfCounts))
+				installIfIdx[dep] = id
+				installIfCounts = append(installIfCounts, 0)
+			}
+			installIfCounts[id]++
+			installIfIDs = append(installIfIDs, id)
+		}
+	}
+
+	installIfMap = make(map[string][]*repositoryPackage, len(installIfIdx))
+	installIfRefs := make([]*repositoryPackage, totalInstallIf)
+	installIfOffsets := installIfCounts
+	off = 0
+	for dep, id := range installIfIdx {
+		n := installIfCounts[id]
+		installIfMap[dep] = installIfRefs[off : off+n : off+n]
+		installIfOffsets[id] = off
+		off += n
+	}
+	iidx := 0
+	for i := range backing {
+		pkg := &backing[i]
+		for range pkg.InstallIf {
+			id := installIfIDs[iidx]
+			iidx++
+			pos := installIfOffsets[id]
+			installIfRefs[pos] = pkg
+			installIfOffsets[id] = pos + 1
+		}
+	}
+
 	return nameMap, installIfMap
 }
 

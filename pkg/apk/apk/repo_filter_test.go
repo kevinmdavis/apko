@@ -419,7 +419,8 @@ func TestExtendDoesNotShareAppendedSlices(t *testing.T) {
 		{Name: "foo", Version: "2-r0"},
 		{Name: "foo", Version: "3-r0"},
 	})})
-	// Three appends leave spare capacity that an in-place append would share.
+	// Give the slice spare capacity so an in-place append in Extend would share it.
+	base.nameMap["foo"] = append(make([]*repositoryPackage, 0, len(base.nameMap["foo"])+1), base.nameMap["foo"]...)
 	require.Greater(t, cap(base.nameMap["foo"]), len(base.nameMap["foo"]))
 
 	four := base.Extend(ctx, filterTestIndex([]*Package{{Name: "foo", Version: "4-r0"}}))
