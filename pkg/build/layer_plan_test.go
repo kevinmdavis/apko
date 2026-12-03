@@ -20,12 +20,14 @@ import (
 	"compress/gzip"
 	"crypto/sha1" //nolint:gosec // APK per-file checksums are SHA-1
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"maps"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -33,6 +35,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"chainguard.dev/apko/pkg/apk/apk"
+	apkfs "chainguard.dev/apko/pkg/apk/fs"
 	apktypes "chainguard.dev/apko/pkg/apk/types"
 	"chainguard.dev/apko/pkg/build"
 	"chainguard.dev/apko/pkg/build/types"
@@ -132,6 +135,11 @@ const unusedRepository = "/nonexistent/layer-plans"
 // rewrites etc/passwd, and changes the ownership of usr/share/b/data.
 func newContext(t *testing.T, report func(name string, data []byte) string, opts ...build.Option) *build.Context {
 	t.Helper()
+	return newContextWithFS(t, tarfs.New(), fakePackages(report), opts...)
+}
+
+func newContextWithFS(t *testing.T, fsys apkfs.FullFS, pkgs []apk.PackageContents, opts ...build.Option) *build.Context {
+	t.Helper()
 	uid, gid := uint32(65532), uint32(65532)
 	ic := types.ImageConfiguration{
 		Contents: types.ImageContents{Repositories: []string{unusedRepository}},
@@ -142,11 +150,11 @@ func newContext(t *testing.T, report func(name string, data []byte) string, opts
 		Paths:    []types.PathMutation{{Path: "usr/share/b/data", Type: "permissions", UID: &uid, GID: &gid, Permissions: 0o644}},
 		Layering: &types.Layering{Strategy: "origin", Budget: 2},
 	}
-	bc, err := build.New(t.Context(), tarfs.New(), withIsolatedDirs(t, append([]build.Option{
+	bc, err := build.New(t.Context(), fsys, withIsolatedDirs(t, append([]build.Option{
 		build.WithImageConfiguration(ic),
 		build.WithArch(types.ParseArchitecture("x86_64")),
 		build.WithSourceDateEpoch(time.Unix(1700000000, 0).UTC()),
-		build.WithPreResolvedPackages(fakePackages(report)),
+		build.WithPreResolvedPackages(pkgs),
 	}, opts...)...)...)
 	if err != nil {
 		t.Fatal(err)
@@ -433,4 +441,187 @@ func TestPlanLayersNeedsLayeredTar(t *testing.T) {
 	if _, _, err := newContext(t, reportSHA256, build.WithFormat("erofs")).PlanLayers(ctx); err == nil {
 		t.Error("erofs build: got = nil, wanted an error")
 	}
+}
+
+func findLayerWithEntry(t *testing.T, plans []*build.LayerPlan, name string) *build.LayerPlan {
+	t.Helper()
+	for _, p := range plans {
+		for _, e := range p.Entries() {
+			if e.Header.Name == name {
+				return p
+			}
+		}
+	}
+	t.Fatalf("no planned layer contains %q", name)
+	return nil
+}
+
+// TestRenderVerifyContent checks that Render succeeds when file content matches
+// the plan and fails when a regular file's bytes or size drift between
+// PlanLayers and Render.
+func TestRenderVerifyContent(t *testing.T) {
+	t.Run("matching content", func(t *testing.T) {
+		plans, content := planLayers(t, newContext(t, reportSHA256))
+		for _, p := range plans {
+			render(t, p, content)
+		}
+	})
+
+	t.Run("same size different bytes", func(t *testing.T) {
+		fsys := tarfs.New()
+		plans, content := planLayers(t, newContextWithFS(t, fsys, fakePackages(reportSHA256)))
+		mutated := []byte("X binary\n")
+		if err := fsys.WriteFile("usr/bin/a", mutated, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		_, err := findLayerWithEntry(t, plans, "usr/bin/a").Render(t.Context(), content, &buf)
+		if err == nil {
+			t.Fatal("Render succeeded after same-size mutation, want digest mismatch error")
+		}
+		wantGot := sha256Of(mutated)
+		wantPlanned := sha256Of([]byte("a binary\n"))
+		if !strings.Contains(err.Error(), "usr/bin/a") || !strings.Contains(err.Error(), wantGot) || !strings.Contains(err.Error(), wantPlanned) {
+			t.Errorf("error = %q, want path %q with got %q and planned %q", err, "usr/bin/a", wantGot, wantPlanned)
+		}
+	})
+
+	t.Run("backing file drifted same size", func(t *testing.T) {
+		fsys := tarfs.New()
+		pkgs := fakePackages(reportSHA256)
+		plans, content := planLayers(t, newContextWithFS(t, fsys, pkgs))
+		// Mutate the backing package MapFS directly so tarfs metadata stays
+		// unchanged while Render streams different bytes.
+		mutated := []byte("X binary\n")
+		pkgs[0].(fakePackage).files["usr/bin/a"].Data = mutated
+		var buf bytes.Buffer
+		_, err := findLayerWithEntry(t, plans, "usr/bin/a").Render(t.Context(), content, &buf)
+		if err == nil {
+			t.Fatal("Render succeeded after backing file mutation, want digest mismatch error")
+		}
+		if !strings.Contains(err.Error(), "usr/bin/a") || !strings.Contains(err.Error(), sha256Of(mutated)) {
+			t.Errorf("error = %q, want digest mismatch for usr/bin/a", err)
+		}
+	})
+
+	t.Run("sha512 matching and mismatch", func(t *testing.T) {
+		reportSHA512 := func(_ string, data []byte) string {
+			return fmt.Sprintf("sha512:%x", sha512.Sum512(data))
+		}
+		fsys := tarfs.New()
+		pkgs := fakePackages(reportSHA512)
+		plans, content := planLayers(t, newContextWithFS(t, fsys, pkgs))
+		layer := findLayerWithEntry(t, plans, "usr/bin/a")
+		render(t, layer, content)
+
+		mutated := []byte("X binary\n")
+		pkgs[0].(fakePackage).files["usr/bin/a"].Data = mutated
+		var buf bytes.Buffer
+		_, err := layer.Render(t.Context(), content, &buf)
+		if err == nil {
+			t.Fatal("Render succeeded after sha512 backing file mutation, want error")
+		}
+		wantGot := reportSHA512("", mutated)
+		if !strings.Contains(err.Error(), "usr/bin/a") || !strings.Contains(err.Error(), wantGot) {
+			t.Errorf("error = %q, want sha512 mismatch %q for usr/bin/a", err, wantGot)
+		}
+	})
+
+	t.Run("shorter file", func(t *testing.T) {
+		fsys := tarfs.New()
+		plans, content := planLayers(t, newContextWithFS(t, fsys, fakePackages(reportSHA256)))
+		if err := fsys.WriteFile("usr/bin/a", []byte("short"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		_, err := findLayerWithEntry(t, plans, "usr/bin/a").Render(t.Context(), content, &buf)
+		if err == nil {
+			t.Fatal("Render succeeded after shrinking file, want error")
+		}
+		if !strings.Contains(err.Error(), "usr/bin/a") || !strings.Contains(err.Error(), "copied 5 bytes, planned 9") {
+			t.Errorf("error = %q, want size mismatch for usr/bin/a", err)
+		}
+	})
+
+	t.Run("longer file", func(t *testing.T) {
+		fsys := tarfs.New()
+		plans, content := planLayers(t, newContextWithFS(t, fsys, fakePackages(reportSHA256)))
+		if err := fsys.WriteFile("usr/bin/a", []byte("a binary, longer\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		_, err := findLayerWithEntry(t, plans, "usr/bin/a").Render(t.Context(), content, &buf)
+		if err == nil {
+			t.Fatal("Render succeeded after growing file, want error")
+		}
+		if !errors.Is(err, tar.ErrWriteTooLong) || !strings.Contains(err.Error(), "usr/bin/a") {
+			t.Errorf("error = %v, want tar.ErrWriteTooLong for usr/bin/a", err)
+		}
+	})
+
+	t.Run("hardlink target mutated", func(t *testing.T) {
+		fsys := tarfs.New()
+		plans, content := planLayers(t, newContextWithFS(t, fsys, fakePackages(reportSHA256)))
+		// Writing through the hardlink updates the shared underlying node.
+		if err := fsys.WriteFile("usr/bin/a-alias", []byte("X binary\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		_, err := findLayerWithEntry(t, plans, "usr/bin/a-alias").Render(t.Context(), content, &buf)
+		if err == nil {
+			t.Fatal("Render succeeded after mutating hardlink target, want error")
+		}
+		if !strings.Contains(err.Error(), "usr/bin/a") {
+			t.Errorf("error = %q, want usr/bin/a digest mismatch", err)
+		}
+	})
+
+	t.Run("empty regular file", func(t *testing.T) {
+		fsys := tarfs.New()
+		plans, content := planLayers(t, newContextWithFS(t, fsys, fakePackages(reportSHA256)))
+		// Empty regular files have no content bytes in the tar stream, so Render
+		// writes the planned zero-size header without reading from fsys.
+		if err := fsys.WriteFile("usr/share/a/empty", []byte("now non-empty"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		layer := findLayerWithEntry(t, plans, "usr/share/a/empty")
+		b, _ := render(t, layer, content)
+		for _, e := range readLayer(t, b) {
+			if e.Header.Name == "usr/share/a/empty" && (e.Header.Size != 0 || e.Content != "") {
+				t.Errorf("usr/share/a/empty rendered as size %d (%q), want empty", e.Header.Size, e.Content)
+			}
+		}
+	})
+
+	t.Run("custom digest scheme", func(t *testing.T) {
+		reportCustom := func(name string, _ []byte) string { return "custom:" + name }
+		fsys := tarfs.New()
+		plans, content := planLayers(t, newContextWithFS(t, fsys, fakePackages(reportCustom)))
+		layer := findLayerWithEntry(t, plans, "usr/bin/a")
+		render(t, layer, content)
+
+		if err := fsys.WriteFile("usr/bin/a", []byte("X binary\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		_, err := layer.Render(t.Context(), content, &buf)
+		if err == nil {
+			t.Fatal("Render succeeded after same-size mutation with custom digest, want error")
+		}
+		if !strings.Contains(err.Error(), "usr/bin/a") || !strings.Contains(err.Error(), "custom:usr/bin/a") {
+			t.Errorf("error = %q, want custom digest mismatch for usr/bin/a", err)
+		}
+
+		if err := fsys.WriteFile("usr/bin/a", []byte("short"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		buf.Reset()
+		_, err = layer.Render(t.Context(), content, &buf)
+		if err == nil {
+			t.Fatal("Render succeeded after shrinking file with custom digest, want error")
+		}
+		if !strings.Contains(err.Error(), "copied 5 bytes, planned 9") {
+			t.Errorf("error = %q, want size mismatch", err)
+		}
+	})
 }

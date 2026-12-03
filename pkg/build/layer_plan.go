@@ -19,7 +19,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
@@ -28,6 +30,7 @@ import (
 	"maps"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -142,8 +145,9 @@ func (c *LayerContent) open(e *PlanEntry) (io.ReadCloser, error) {
 }
 
 // Render writes p's layer to w as a gzipped tar archive, reading content
-// from c, and returns its digests. If it returns an error, what it wrote
-// to w is not a valid layer and should be discarded.
+// from c, and returns its digests. Each non-empty regular file is checked
+// against its planned size and content digest. If Render returns an error,
+// what it wrote to w is not a valid layer and should be discarded.
 func (p *LayerPlan) Render(ctx context.Context, c *LayerContent, w io.Writer) (*LayerDigests, error) {
 	// With the same compression settings, pgzip produces the same output
 	// regardless of worker count, matching BuildLayers.
@@ -162,8 +166,72 @@ func (p *LayerPlan) Render(ctx context.Context, c *LayerContent, w io.Writer) (*
 	return &d, nil
 }
 
+// digestHashers reuses hash.Hash instances across entries in a single render.
+type digestHashers struct {
+	sha256 hash.Hash
+	sha384 hash.Hash
+	sha512 hash.Hash
+}
+
+// forDigest returns a reset hash.Hash and algorithm name for digest
+// ("<algorithm>:<hex>"), or nil when the algorithm is not hashed locally.
+func (d *digestHashers) forDigest(digest string) (hash.Hash, string) {
+	alg, _, ok := strings.Cut(digest, ":")
+	if !ok {
+		return nil, ""
+	}
+	var h hash.Hash
+	switch alg {
+	case "sha256":
+		if d.sha256 == nil {
+			d.sha256 = sha256.New()
+		}
+		h = d.sha256
+	case "sha384":
+		if d.sha384 == nil {
+			d.sha384 = sha512.New384()
+		}
+		h = d.sha384
+	case "sha512":
+		if d.sha512 == nil {
+			d.sha512 = sha512.New()
+		}
+		h = d.sha512
+	default:
+		return nil, ""
+	}
+	h.Reset()
+	return h, alg
+}
+
+// fileContentDigest returns the ContentDigest reported by r's FileInfo when
+// r is an fs.File whose FileInfo implements ContentDigest.
+func fileContentDigest(r io.Reader) (string, bool, error) {
+	f, ok := r.(fs.File)
+	if !ok {
+		return "", false, nil
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return "", false, err
+	}
+	cd, ok := info.(interface{ ContentDigest() (string, error) })
+	if !ok {
+		return "", false, nil
+	}
+	d, err := cd.ContentDigest()
+	if err != nil {
+		return "", true, err
+	}
+	return d, true, nil
+}
+
 func (p *LayerPlan) writeEntries(ctx context.Context, tw *tar.Writer, c *LayerContent) error {
 	buf := make([]byte, 1<<20)
+	var (
+		hashers digestHashers
+		sumBuf  [sha512.Size]byte
+	)
 	for i := range p.entries {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -180,7 +248,20 @@ func (p *LayerPlan) writeEntries(ctx context.Context, tw *tar.Writer, c *LayerCo
 		if err != nil {
 			return fmt.Errorf("%s: %w", hdr.Name, err)
 		}
-		_, err = io.CopyBuffer(tw, data, buf)
+		dst := io.Writer(tw)
+		h, alg := hashers.forDigest(e.Digest)
+		if h != nil {
+			dst = io.MultiWriter(tw, h)
+		}
+		n, err := io.CopyBuffer(dst, data, buf)
+		var (
+			gotDigest string
+			hasDigest bool
+			statErr   error
+		)
+		if err == nil && h == nil && e.Digest != "" {
+			gotDigest, hasDigest, statErr = fileContentDigest(data)
+		}
 		// Should never fail in practice.
 		cerr := data.Close()
 		if err != nil {
@@ -188,6 +269,22 @@ func (p *LayerPlan) writeEntries(ctx context.Context, tw *tar.Writer, c *LayerCo
 		}
 		if cerr != nil {
 			return fmt.Errorf("closing %s: %w", hdr.Name, cerr)
+		}
+		if n != hdr.Size {
+			return fmt.Errorf("%s: copied %d bytes, planned %d", hdr.Name, n, hdr.Size)
+		}
+		if h != nil {
+			got := alg + ":" + hex.EncodeToString(h.Sum(sumBuf[:0]))
+			if got != e.Digest {
+				return fmt.Errorf("%s: content digest %s, planned %s", hdr.Name, got, e.Digest)
+			}
+		} else if e.Digest != "" {
+			if statErr != nil {
+				return fmt.Errorf("checking %s: %w", hdr.Name, statErr)
+			}
+			if hasDigest && gotDigest != e.Digest {
+				return fmt.Errorf("%s: content digest %s, planned %s", hdr.Name, gotDigest, e.Digest)
+			}
 		}
 	}
 	return nil
