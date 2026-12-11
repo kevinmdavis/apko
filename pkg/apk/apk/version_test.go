@@ -934,6 +934,8 @@ func TestResolverPackageNameVersionPin(t *testing.T) {
 		dep     versionDependency
 		pin     string
 	}{
+		{"", "", "", versionAny, ""},
+		{"=1.2.3", "=1.2.3", "", versionAny, ""},
 		{"agetty", "agetty", "", versionAny, ""},
 		{"foo-dev", "foo-dev", "", versionAny, ""},
 		{"name@edge", "name", "", versionAny, "edge"},
@@ -941,6 +943,8 @@ func TestResolverPackageNameVersionPin(t *testing.T) {
 		{"name@edge-main", "name", "", versionAny, "edge-main"},
 		{"name@edge_main", "name", "", versionAny, "edge_main"},
 		{"name@edge.main", "name", "", versionAny, "edge.main"},
+		{"name@", "name@", "", versionAny, ""},
+		{"name@a@b", "name@a@b", "", versionAny, ""},
 		{"name=1.2.3", "name", "1.2.3", versionEqual, ""},
 		{"name>1.2.3", "name", "1.2.3", versionGreater, ""},
 		{"name<1.2.3", "name", "1.2.3", versionLess, ""},
@@ -948,13 +952,23 @@ func TestResolverPackageNameVersionPin(t *testing.T) {
 		{"name<=1.2.3", "name", "1.2.3", versionLessEqual, ""},
 		{"name~1.2.3", "name", "1.2.3", versionTilde, ""},
 		{"name=~1.2.3", "name", "1.2.3", versionTilde, ""},
+		{"name==1.2.3", "name", "1.2.3", versionAny, ""},
+		{"name=", "name=", "", versionAny, ""},
+		{"name==", "name", "=", versionEqual, ""},
+		{"name=@edge", "name=@edge", "", versionAny, ""},
 		{"name@edge=1.2.3", "name@edge=1.2.3", "", versionAny, ""}, // wrong order, so just returns the whole thing
 		{"name=1.2.3@community", "name", "1.2.3", versionEqual, "community"},
 		{"name=1.2.3@edge-main", "name", "1.2.3", versionEqual, "edge-main"},
+		{"name=1.2.3@bad!pin", "name=1.2.3@bad!pin", "", versionAny, ""},
+		{"so:libfoo.so.6", "so:libfoo.so.6", "", versionAny, ""},
 		{"so:libfoo.so.6=6", "so:libfoo.so.6", "0.6", versionEqual, ""},
 		{"so:libfoo.so.6=6@foo-r1", "so:libfoo.so.6", "0.6", versionEqual, "foo-r1"},
+		{"so:libfoo.so.6=6@bad!pin", "so:libfoo.so.6=0.6@bad!pin", "", versionAny, ""},
+		{"so:libfoo.so.6>=6", "so:libfoo.so.6", "0.6", versionGreaterEqual, ""},
 		{"so:libfoo.so.6=1.0-r3", "so:libfoo.so.6", "1.0-r3", versionEqual, ""},
 		{"so:libfoo.so.6=1.0-r3@edge", "so:libfoo.so.6", "1.0-r3", versionEqual, "edge"},
+		{"so:libfoo.so.6=1.0-r", "so:libfoo.so.6", "0.1.0-r", versionEqual, ""},
+		{"so:libfoo.so.6=1.0-r3a", "so:libfoo.so.6", "0.1.0-r3a", versionEqual, ""},
 	}
 
 	for _, tt := range tests {

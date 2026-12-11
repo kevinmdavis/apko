@@ -35,14 +35,10 @@ import (
 //
 //   2. allows pulling in dependencies for the tagged package from the tagged repository (though it prefers to use untagged repositories to satisfy dependencies if possible)
 
-var (
-	versionRegex     = regexp.MustCompile(`^([0-9]+)((\.[0-9]+)*)([a-z]?)((_alpha|_beta|_pre|_rc)([0-9]*))?((_cvs|_svn|_git|_hg|_p)([0-9]*))?((-r)([0-9]+))?$`)
-	packageNameRegex = regexp.MustCompile(`^([^@=><~]+)(([=><~]+)([^@]+))?(@([a-zA-Z0-9._-]+))?$`)
-)
+var versionRegex = regexp.MustCompile(`^([0-9]+)((\.[0-9]+)*)([a-z]?)((_alpha|_beta|_pre|_rc)([0-9]*))?((_cvs|_svn|_git|_hg|_p)([0-9]*))?((-r)([0-9]+))?$`)
 
 func init() {
 	versionRegex.Longest()
-	packageNameRegex.Longest()
 }
 
 type packageVersionPreModifier int
@@ -367,7 +363,51 @@ func (p ParsedConstraint) SatisfiedBy(v Version) (bool, error) {
 	return p.dep.satisfies(v, pv), nil
 }
 
-var endsWithReleaseStr = regexp.MustCompile(`-r\d+$`)
+func isVersionOp(b byte) bool {
+	return b == '=' || b == '>' || b == '<' || b == '~'
+}
+
+func hasReleaseSuffix(s string) bool {
+	i := len(s)
+	for i > 0 && s[i-1] >= '0' && s[i-1] <= '9' {
+		i--
+	}
+	return i < len(s) && i >= 2 && s[i-2] == '-' && s[i-1] == 'r'
+}
+
+func isValidPin(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := range len(s) {
+		b := s[i]
+		switch {
+		case b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z', b >= '0' && b <= '9', b == '.', b == '_', b == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func parseVersionDep(matcher string) versionDependency {
+	switch matcher {
+	case "=":
+		return versionEqual
+	case ">":
+		return versionGreater
+	case "<":
+		return versionLess
+	case ">=":
+		return versionGreaterEqual
+	case "<=":
+		return versionLessEqual
+	case "~", "=~":
+		return versionTilde
+	default:
+		return versionAny
+	}
+}
 
 func ResolvePackageNameVersionPin(pkgName string) ParsedConstraint {
 	// Due to https://github.com/chainguard-dev/melange/pull/1871,
@@ -383,54 +423,65 @@ func ResolvePackageNameVersionPin(pkgName string) ParsedConstraint {
 	// substring (`-rN`), as that indicates that it has a proper
 	// versioned depends/provides containing the package version.
 	if strings.HasPrefix(pkgName, "so:") {
-		onlyPkgName, rest, found := strings.Cut(pkgName, "=")
-		pkgVersion, tag, hasTag := strings.Cut(rest, "@")
-		if found && !endsWithReleaseStr.MatchString(pkgVersion) {
-			pkgName = onlyPkgName + "=0." + pkgVersion
-			if hasTag {
-				pkgName += "@" + tag
+		if onlyPkgName, rest, found := strings.Cut(pkgName, "="); found {
+			pkgVersion, _, _ := strings.Cut(rest, "@")
+			if !hasReleaseSuffix(pkgVersion) {
+				pkgName = onlyPkgName + "=0." + rest
 			}
 		}
 	}
 
-	parts := packageNameRegex.FindAllStringSubmatch(pkgName, -1)
-	if len(parts) == 0 || len(parts[0]) < 2 {
+	i := 0
+	for i < len(pkgName) && !isVersionOp(pkgName[i]) && pkgName[i] != '@' {
+		i++
+	}
+	if i == 0 || i == len(pkgName) {
 		return ParsedConstraint{
 			Name: pkgName,
 			dep:  versionAny,
 		}
 	}
-	// layout: [full match, name, =version, =|>|<, version, @pin, pin]
-	p := ParsedConstraint{
-		Name:    parts[0][1],
-		Version: parts[0][4],
-		pin:     parts[0][6],
-		dep:     versionAny,
-	}
 
-	matcher := parts[0][3]
-	if matcher != "" {
-		// we have an equal
-		switch matcher {
-		case "=":
-			p.dep = versionEqual
-		case ">":
-			p.dep = versionGreater
-		case "<":
-			p.dep = versionLess
-		case ">=":
-			p.dep = versionGreaterEqual
-		case "<=":
-			p.dep = versionLessEqual
-		case "~":
-			p.dep = versionTilde
-		case "=~":
-			p.dep = versionTilde
-		default:
-			p.dep = versionAny
+	name, rest := pkgName[:i], pkgName[i:]
+
+	var pin string
+	if before, after, hasPin := strings.Cut(rest, "@"); hasPin {
+		if !isValidPin(after) {
+			return ParsedConstraint{
+				Name: pkgName,
+				dep:  versionAny,
+			}
+		}
+		rest, pin = before, after
+	}
+	if rest == "" {
+		return ParsedConstraint{
+			Name: name,
+			dep:  versionAny,
+			pin:  pin,
 		}
 	}
-	return p
+
+	opEnd := 1
+	for opEnd < len(rest) && isVersionOp(rest[opEnd]) {
+		opEnd++
+	}
+	if opEnd == len(rest) {
+		if len(rest) < 2 {
+			return ParsedConstraint{
+				Name: pkgName,
+				dep:  versionAny,
+			}
+		}
+		opEnd = len(rest) - 1
+	}
+
+	return ParsedConstraint{
+		Name:    name,
+		Version: rest[opEnd:],
+		dep:     parseVersionDep(rest[:opEnd]),
+		pin:     pin,
+	}
 }
 
 type filterOptions struct {
@@ -517,7 +568,7 @@ func filterPackages(pkgs []*repositoryPackage, dq map[*RepositoryPackage]string,
 		}
 
 		for _, prov := range pkg.Provides {
-			version := cachedResolvePackageNameVersionPin(prov).Version
+			version := ResolvePackageNameVersionPin(prov).Version
 			if version == "" {
 				continue
 			}
