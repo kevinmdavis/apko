@@ -1349,4 +1349,11 @@ func TestDisqualifyingOtherArchitectures(t *testing.T) {
 	resolver := NewPkgResolver(context.Background(), armIndex)
 	_, _, err := resolver.GetPackagesWithDependencies(context.Background(), names, byArch)
 	require.ErrorContains(t, err, "package \"onlyinarm64-1.0.0.apk\" not available for arch \"x86_64\"")
+
+	// Missing on multiple sibling arches deterministically reports the first in sorted arch order.
+	byArch["riscv64"] = testNamedRepositoryFromIndexes(index)
+	for range 10 {
+		_, _, err := NewPkgResolver(context.Background(), armIndex).GetPackagesWithDependencies(context.Background(), names, byArch)
+		require.ErrorContains(t, err, "package \"onlyinarm64-1.0.0.apk\" not available for arch \"riscv64\"")
+	}
 }

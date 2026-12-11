@@ -20,6 +20,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -645,27 +646,28 @@ func TestFilteredByArchMatchesPerTenant(t *testing.T) {
 			}
 
 			requireNotCached(t, globalResolverCache.lruCache, catalogs)
-			requireNotCached(t, globalDisqualifyCache.lruCache, catalogs)
 		})
 	}
 }
 
-// TestDisqualifyResolverDifferenceFiltersOnce checks that the cross-arch check
-// asks each resolver's filter about each package once, however many arches
-// there are and however many names a package provides.
-func TestDisqualifyResolverDifferenceFiltersOnce(t *testing.T) {
+// TestGetPackagesWithDependenciesByArchLazyFilter checks that the lazy
+// cross-arch check never invokes sibling filters for unrelated packages and
+// checks each visited candidate at most once per sibling arch even when
+// referenced through multiple provides.
+func TestGetPackagesWithDependenciesByArchLazyFilter(t *testing.T) {
 	ctx := t.Context()
 	arches := []string{"x86_64", "aarch64", "riscv64"}
 	byArch := map[string]*PkgResolver{}
 	calls := map[string]map[string]int{}
 	for _, arch := range arches {
 		pkgs := []*Package{
+			{Name: "app", Version: "1-r0", Dependencies: []string{"so:libfoo.so.1", "cmd:foo"}},
 			{Name: "foo", Version: "1-r0", Provides: []string{"so:libfoo.so.1", "cmd:foo"}},
 			{Name: "bar", Version: "1-r0", Provides: []string{"cmd:bar"}},
 			{Name: "hidden", Version: "1-r0"},
 		}
 		if arch == "x86_64" {
-			pkgs = append(pkgs, &Package{Name: "foo", Version: "2-r0", Provides: []string{"so:libfoo.so.1"}})
+			pkgs = append(pkgs, &Package{Name: "foo", Version: "2-r0", Provides: []string{"so:libfoo.so.1", "cmd:foo"}})
 		}
 		calls[arch] = map[string]int{}
 		byArch[arch] = BuildPkgResolver(ctx, []NamedIndex{filterTestIndex(pkgs)}).Filtered(func(rp *RepositoryPackage) bool {
@@ -674,18 +676,61 @@ func TestDisqualifyResolverDifferenceFiltersOnce(t *testing.T) {
 		})
 	}
 
-	dq := disqualifyResolverDifference(byArch)
+	got, _, err := byArch["x86_64"].GetPackagesWithDependenciesByArch(ctx, []string{"app"}, byArch)
+	require.NoError(t, err)
+	gotKeys := make([]string, 0, len(got))
+	for _, pkg := range got {
+		gotKeys = append(gotKeys, pkgKey(pkg.Package))
+	}
+	require.Equal(t, []string{"foo-1-r0", "app-1-r0"}, gotKeys)
 
+	// Unrelated packages must never be inspected on any arch.
 	for _, arch := range arches {
-		for key, n := range calls[arch] {
-			require.Equalf(t, 1, n, "%s on %s", key, arch)
+		require.Zero(t, calls[arch]["bar-1-r0"], "bar on %s", arch)
+		require.Zero(t, calls[arch]["hidden-1-r0"], "hidden on %s", arch)
+	}
+
+	// Sibling filters are called at most once per checked candidate despite
+	// foo being referenced via both so:libfoo.so.1 and cmd:foo.
+	for _, arch := range []string{"aarch64", "riscv64"} {
+		require.Equal(t, 1, calls[arch]["foo-1-r0"], "foo-1-r0 on %s", arch)
+		require.Equal(t, 1, calls[arch]["app-1-r0"], "app-1-r0 on %s", arch)
+		require.Zero(t, calls[arch]["foo-2-r0"], "foo-2-r0 absent on %s", arch)
+	}
+}
+
+// TestGetPackagesWithDependenciesByArchConcurrent checks that concurrent
+// resolutions sharing a byArch map do not race when sibling resolvers check
+// availability while other arches are resolving.
+func TestGetPackagesWithDependenciesByArchConcurrent(t *testing.T) {
+	ctx := t.Context()
+	arches := []string{"x86_64", "aarch64", "riscv64"}
+	byArch := map[string]*PkgResolver{}
+	for _, arch := range arches {
+		pkgs := []*Package{
+			{Name: "app", Version: "1-r0", Dependencies: []string{"lib"}},
+			{Name: "lib", Version: "1-r0"},
+			{Name: "lib", Version: "2-r0"},
 		}
+		keepV2 := arch != "riscv64"
+		byArch[arch] = BuildPkgResolver(ctx, []NamedIndex{filterTestIndex(pkgs)}).Filtered(func(rp *RepositoryPackage) bool {
+			return keepV2 || rp.Name != "lib" || rp.Version != "2-r0"
+		})
 	}
-	got := make([]string, 0, len(dq))
-	for pkg := range dq {
-		got = append(got, pkgKey(pkg.Package))
+
+	var wg sync.WaitGroup
+	for _, arch := range arches {
+		wg.Go(func() {
+			got, _, err := byArch[arch].GetPackagesWithDependenciesByArch(ctx, []string{"app"}, byArch)
+			require.NoError(t, err)
+			keys := make([]string, 0, len(got))
+			for _, pkg := range got {
+				keys = append(keys, pkgKey(pkg.Package))
+			}
+			require.Equal(t, []string{"lib-1-r0", "app-1-r0"}, keys)
+		})
 	}
-	require.Equal(t, []string{"foo-2-r0"}, got)
+	wg.Wait()
 }
 
 // requireNotCached checks that no entry of c is keyed by any of indexes.
